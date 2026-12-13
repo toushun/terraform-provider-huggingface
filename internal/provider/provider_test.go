@@ -259,6 +259,31 @@ func TestWhoAmI(t *testing.T) {
 	})
 }
 
+func TestOrganization(t *testing.T) {
+	f := hubtest.New()
+	defer f.Close()
+	f.Put("model/example-org/m", hubtest.Repo{})
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		// The good step last: the test's closing destroy runs its config.
+		Steps: []resource.TestStep{{
+			Config:      providerBlock(f) + `data "huggingface_organization" "org" { name = "-bad" }`,
+			ExpectError: regexp.MustCompile(`Invalid namespace`),
+		}, {
+			Config:      providerBlock(f) + `data "huggingface_organization" "org" { name = "example-user" }`,
+			ExpectError: regexp.MustCompile(`No organization is named "example-user"`),
+		}, {
+			Config: providerBlock(f) + `data "huggingface_organization" "org" { name = "example-org" }`,
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr("data.huggingface_organization.org", "fullname", "Example Org (example-org)"),
+				resource.TestCheckResourceAttr("data.huggingface_organization.org", "num_models", "1"),
+				resource.TestCheckResourceAttr("data.huggingface_organization.org", "verified", "false"),
+				resource.TestCheckResourceAttr("data.huggingface_organization.org", "plan", "team"),
+			),
+		}},
+	})
+}
+
 func TestBadToken(t *testing.T) {
 	f := hubtest.New()
 	defer f.Close()

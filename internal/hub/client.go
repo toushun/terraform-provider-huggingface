@@ -1,5 +1,6 @@
-// Package hub is a minimal client for the Hugging Face Hub HTTP API: the five
-// calls a repo resource and a whoami data source need, nothing else.
+// Package hub is a minimal client for the Hugging Face Hub HTTP API: the
+// calls a repo resource and the whoami and organization data sources need,
+// nothing else.
 //
 // Endpoints (from huggingface_hub hf_api.py and https://huggingface.co/.well-known/openapi.json):
 //
@@ -18,6 +19,7 @@
 // and this client disagree.
 //
 //	GET    /api/whoami-v2
+//	GET    /api/organizations/{name}/overview
 //
 // Auth is "Authorization: Bearer <token>". Errors are read as huggingface_hub
 // reads them; see errors.go.
@@ -318,6 +320,56 @@ func (c *Client) WhoAmI(ctx context.Context) (WhoAmI, error) {
 		w.Orgs = append(w.Orgs, Org{Name: o.Name, RoleInOrg: o.RoleInOrg})
 	}
 	return w, nil
+}
+
+// Organization is huggingface_hub's Organization: an organization's public
+// overview.
+type Organization struct {
+	Name         string
+	Fullname     string
+	Details      string
+	AvatarURL    string
+	Verified     bool
+	Plan         string
+	NumUsers     int64
+	NumModels    int64
+	NumDatasets  int64
+	NumSpaces    int64
+	NumFollowers int64
+	NumPapers    int64
+}
+
+// GetOrganization sends GET /api/organizations/{name}/overview, as
+// get_organization_overview does. The Hub answers a plain 404 (no
+// X-Error-Code) for a name that is no organization, a user's included;
+// that error says so.
+func (c *Client) GetOrganization(ctx context.Context, name string) (Organization, error) {
+	if err := ValidateNamespace(name); err != nil {
+		return Organization{}, err
+	}
+	var out struct {
+		Name         string `json:"name"`
+		Fullname     string `json:"fullname"`
+		Details      string `json:"details"`
+		AvatarURL    string `json:"avatarUrl"`
+		Verified     bool   `json:"isVerified"`
+		Plan         string `json:"plan"`
+		NumUsers     int64  `json:"numUsers"`
+		NumModels    int64  `json:"numModels"`
+		NumDatasets  int64  `json:"numDatasets"`
+		NumSpaces    int64  `json:"numSpaces"`
+		NumFollowers int64  `json:"numFollowers"`
+		NumPapers    int64  `json:"numPapers"`
+	}
+	err := c.do(ctx, http.MethodGet, "/api/organizations/"+url.PathEscape(name)+"/overview", nil, nil, &out)
+	var e *APIError
+	if errors.As(err, &e) && e.Status == http.StatusNotFound {
+		e.Note = fmt.Sprintf("No organization is named %q (a user's name is not one).", name)
+	}
+	if err != nil {
+		return Organization{}, err
+	}
+	return Organization(out), nil
 }
 
 // checkVisibility is _resolve_repo_visibility's check.

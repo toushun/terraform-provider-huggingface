@@ -300,3 +300,28 @@ func TestPortedValues(t *testing.T) {
 	}
 	mustFind(t, api, "hf_api.py", `(if visibility == "protected" and repo_type != constants\.REPO_TYPE_SPACE:)`)
 }
+
+// TestOrganizationFields: GetOrganization reads every field of the
+// library's Organization except is_following, which is about the token's
+// user, not the organization.
+func TestOrganizationFields(t *testing.T) {
+	src := readSource(t, "hf_api.py")
+	start := strings.Index(src, "\nclass Organization:")
+	if start < 0 {
+		t.Fatal("hf_api.py has no class Organization")
+	}
+	cls := src[start:]
+	if end := regexp.MustCompile(`\n(?:@|class |def )`).FindStringIndex(cls[1:]); end != nil {
+		cls = cls[:1+end[0]]
+	}
+	var lib []string
+	for _, m := range regexp.MustCompile(`kwargs\.pop\("(\w+)"`).FindAllStringSubmatch(cls, -1) {
+		lib = append(lib, m[1])
+	}
+	slices.Sort(lib)
+	want := []string{"avatarUrl", "details", "fullname", "isFollowing", "isVerified", "name",
+		"numDatasets", "numFollowers", "numModels", "numPapers", "numSpaces", "numUsers", "plan"}
+	if !slices.Equal(lib, want) {
+		t.Fatalf("Organization's fields are now %q, were %q: port the change to GetOrganization", lib, want)
+	}
+}

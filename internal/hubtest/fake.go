@@ -1,4 +1,4 @@
-// Package hubtest is an in-memory imitation of the five Hub endpoints the
+// Package hubtest is an in-memory imitation of the Hub endpoints the
 // provider uses, shaped after the official OpenAPI spec and real answers
 // observed from unauthenticated public GETs (2026-12-13).
 package hubtest
@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -183,6 +184,27 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch {
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/organizations/") && strings.HasSuffix(r.URL.Path, "/overview"):
+		// Public: no token needed. A name that is no organization (a
+		// user's too) is a plain 404, without X-Error-Code.
+		name := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/organizations/"), "/overview")
+		if !slices.Contains(f.Orgs, name) {
+			fail(w, 404, "", "Sorry, we can't find the page you are looking for.")
+			return
+		}
+		n := map[string]int{}
+		for key := range f.Repos {
+			if typ, rest, _ := strings.Cut(key, "/"); strings.HasPrefix(rest, name+"/") {
+				n[typ]++
+			}
+		}
+		ok(w, map[string]any{
+			"_id": "0123456789abcdef0123456a", "avatarUrl": "https://example.invalid/" + name + ".png",
+			"fullname": "Example Org (" + name + ")", "name": name, "details": "An organization of the fake Hub.",
+			"isVerified": false, "isFollowing": false, "plan": "team",
+			"numUsers": 1, "numModels": n["model"], "numSpaces": n["space"], "numDatasets": n["dataset"],
+			"numKernels": 0, "numBuckets": 0, "numPapers": 0, "numFollowers": 3,
+		})
 	case r.Method == http.MethodGet && r.URL.Path == "/api/whoami-v2":
 		if !authed {
 			fail(w, 401, "", "Invalid username or password.")

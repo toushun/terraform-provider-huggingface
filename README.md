@@ -13,6 +13,10 @@ Terraform: `toushun/huggingface` on the Terraform Registry.
   replacement fail until it is set to `false`.
 - **`huggingface_whoami`** (data source): the account behind the token, its
   organizations and roles, and the token's name and role.
+- **`huggingface_organization`** (data source): an existing organization's
+  public overview; it fails if no organization has the name. Organizations
+  themselves are made on the website: the Hub API cannot create, rename or
+  delete one.
 
 Repository contents (files, commits, model cards) and Space runtime settings
 (hardware, secrets, variables, volumes) are not managed.

@@ -87,5 +87,5 @@ func (p *hfProvider) Resources(context.Context) []func() resource.Resource {
 }
 
 func (p *hfProvider) DataSources(context.Context) []func() datasource.DataSource {
-	return []func() datasource.DataSource{newWhoAmIDataSource}
+	return []func() datasource.DataSource{newWhoAmIDataSource, newOrganizationDataSource}
 }

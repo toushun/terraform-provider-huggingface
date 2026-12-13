@@ -551,3 +551,31 @@ func TestMoveRepo(t *testing.T) {
 		t.Fatal("move was re-sent after a 502")
 	}
 }
+
+func TestGetOrganization(t *testing.T) {
+	f := hubtest.New()
+	defer f.Close()
+	f.Put("dataset/example-org/d", hubtest.Repo{})
+	f.Put("model/other-org/m", hubtest.Repo{})
+	anon, _ := client(f, "")
+	ctx := context.Background()
+	o, err := anon.GetOrganization(ctx, "example-org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Name != "example-org" || o.Fullname != "Example Org (example-org)" || o.Plan != "team" ||
+		o.NumUsers != 1 || o.NumDatasets != 1 || o.NumModels != 0 || o.NumFollowers != 3 || o.Verified {
+		t.Fatalf("%+v", o)
+	}
+	// A user's name is no organization: a plain 404, with a note saying so.
+	_, err = anon.GetOrganization(ctx, "example-user")
+	var e *hub.APIError
+	if !errors.As(err, &e) || e.Status != 404 || !strings.Contains(err.Error(), `No organization is named "example-user"`) {
+		t.Fatalf("got %v", err)
+	}
+	// A bad name never reaches the Hub.
+	n := len(f.Calls)
+	if _, err := anon.GetOrganization(ctx, "../x"); err == nil || len(f.Calls) != n {
+		t.Fatalf("got %v after %d calls", err, len(f.Calls)-n)
+	}
+}
