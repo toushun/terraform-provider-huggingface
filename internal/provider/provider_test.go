@@ -255,3 +255,54 @@ func TestBadToken(t *testing.T) {
 		}},
 	})
 }
+
+// TestRefreshErrors: a Hub error while refreshing fails the plan with a
+// diagnostic that says why, and never drops the repo from the state. Only
+// RepoNotFound does that (TestDriftIsCorrected).
+func TestRefreshErrors(t *testing.T) {
+	f := hubtest.New()
+	defer f.Close()
+	key := "model/example-org/m"
+	cfg := repoCfg{Type: "model", Name: "m", Gated: "off", Protect: off}.hcl(f)
+	fault := func(x hubtest.Fault) func() {
+		return func() {
+			x.Method, x.PathPrefix = "GET", "/api/models/example-org/m"
+			f.AddFault(x)
+		}
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		CheckDestroy:             fakeLacks(f, key),
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{
+				PreConfig:   fault(hubtest.Fault{Status: 401, Error: "Invalid credentials in Authorization header"}),
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`Reading repo: token rejected`),
+			},
+			{
+				PreConfig:   fault(hubtest.Fault{Status: 403, Code: "GatedRepo", Error: "you are not in the authorized list"}),
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`Reading repo: gated repository`),
+			},
+			{
+				PreConfig:   fault(hubtest.Fault{Status: 403, Error: "Access to this resource is disabled."}),
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`Reading repo: repository disabled`),
+			},
+			{
+				PreConfig:   fault(hubtest.Fault{Status: 403, Error: "no"}),
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`(?s)Reading repo: permission denied.*Request ID: Root=1-fake-`),
+			},
+			{
+				// Still in state: this plan is empty, nothing was re-created.
+				Config:   cfg,
+				PlanOnly: true,
+			},
+		},
+	})
+	if n := f.CallsTo("POST", "/api/repos/create"); n != 1 {
+		t.Fatalf("want one create, got %d", n)
+	}
+}

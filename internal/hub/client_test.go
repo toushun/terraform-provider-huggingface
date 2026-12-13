@@ -2,7 +2,9 @@ package hub_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -119,26 +121,186 @@ func TestAuthErrors(t *testing.T) {
 	bad, _ := client(f, "hf_wrong")
 	_, err := bad.WhoAmI(ctx)
 	var e *hub.APIError
-	if !asAPI(err, &e) || e.Status != 401 || e.Message != "Invalid credentials in Authorization header" {
+	if !errors.As(err, &e) || e.Status != 401 || e.ServerMessage != "Invalid credentials in Authorization header" {
 		t.Fatalf("bad token: %v", err)
 	}
-	anon, _ := client(f, "")
-	if _, err := anon.GetRepo(ctx, "dataset", "example-org", "nope"); hub.IsNotFound(err) {
-		t.Fatalf("anonymous read of a missing repo is 401 on the Hub, not 404: %v", err)
+	// A rejected token is never "not found", even on a repo path: a Read
+	// that took it for one would drop every repo from the state.
+	if _, err := bad.GetRepo(ctx, "dataset", "example-org", "nope"); hub.IsNotFound(err) || err == nil {
+		t.Fatalf("bad token on a repo path: %v", err)
 	}
-	if err := anon.CreateRepo(ctx, hub.Repo{Type: "dataset", Org: "example-org", Name: "x"}); !asAPI(err, &e) || e.Status != 401 {
+	// The Hub answers anonymous reads of a missing repo with 401 "Invalid
+	// username or password."; huggingface_hub reads that as RepoNotFound.
+	anon, _ := client(f, "")
+	if _, err := anon.GetRepo(ctx, "dataset", "example-org", "nope"); !hub.IsNotFound(err) {
+		t.Fatalf("anonymous read of a missing repo: want RepoNotFound, got %v", err)
+	}
+	// ...but only on repo paths.
+	if _, err := anon.WhoAmI(ctx); hub.IsNotFound(err) || err == nil {
+		t.Fatalf("anonymous whoami: %v", err)
+	}
+	if err := anon.CreateRepo(ctx, hub.Repo{Type: "dataset", Org: "example-org", Name: "x"}); !errors.As(err, &e) || e.Status != 401 || hub.IsNotFound(err) {
 		t.Fatalf("anon create: %v", err)
 	}
 	good, _ := client(f, f.Token)
-	if err := good.CreateRepo(ctx, hub.Repo{Type: "dataset", Org: "someone-else", Name: "x"}); !asAPI(err, &e) || e.Status != 403 {
+	if err := good.CreateRepo(ctx, hub.Repo{Type: "dataset", Org: "someone-else", Name: "x"}); !hub.IsForbidden(err) ||
+		!strings.Contains(err.Error(), "Make sure the token has the correct permissions") {
 		t.Fatalf("foreign org create: %v", err)
 	}
 }
 
-func asAPI(err error, e **hub.APIError) bool {
-	x, ok := err.(*hub.APIError)
-	*e = x
-	return ok
+// TestErrors checks hf_raise_for_status's classification and _format's
+// message assembly, one Hub answer at a time.
+func TestErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fault hubtest.Fault
+		kind  hub.Kind
+		want  []string // substrings of Error()
+		not   []string
+	}{
+		{
+			name:  "RepoNotFound code",
+			fault: hubtest.Fault{Status: 404, Code: "RepoNotFound", Error: "Repository not found"},
+			kind:  hub.KindRepoNotFound,
+			want:  []string{"HTTP 404 (RepoNotFound) (Request ID: Root=1-fake-1)", "Repository not found. Make sure the organization, name and type are correct."},
+		},
+		{
+			name:  "404 without a code is not RepoNotFound",
+			fault: hubtest.Fault{Status: 404, Error: "Sorry, we can't find the page you are looking for."},
+			kind:  hub.KindOther,
+			want:  []string{"HTTP 404", "Sorry, we can't find the page you are looking for."},
+		},
+		{
+			name:  "GatedRepo",
+			fault: hubtest.Fault{Status: 403, Code: "GatedRepo", Error: "Access to model example-org/m is restricted and you are not in the authorized list."},
+			kind:  hub.KindGatedRepo,
+			want:  []string{"Cannot access gated repo", "you are not in the authorized list"},
+		},
+		{
+			name:  "disabled",
+			fault: hubtest.Fault{Status: 403, Error: "Access to this resource is disabled."},
+			kind:  hub.KindDisabledRepo,
+			want:  []string{"Cannot access repository: Access to this resource is disabled."},
+		},
+		{
+			name:  "403",
+			fault: hubtest.Fault{Status: 403, Error: "You don't have the rights"},
+			kind:  hub.KindForbidden,
+			want:  []string{"Forbidden. Make sure the token has the correct permissions.", "You don't have the rights"},
+		},
+		{
+			name:  "400",
+			fault: hubtest.Fault{Status: 400, Error: "Invalid option at expand[]"},
+			kind:  hub.KindBadRequest,
+			want:  []string{"Bad request:", "Invalid option at expand[]"},
+		},
+		{
+			name: "429 with RateLimit headers",
+			fault: hubtest.Fault{Status: 429, Error: "rate limited", Header: map[string]string{
+				"RateLimit": `"api";r=0;t=42`, "RateLimit-Policy": `"fixed window";"api";q=500;w=300`}},
+			kind: hub.KindRateLimited,
+			want: []string{`you have reached your "api" rate limit.`, "Retry after 42 seconds (0/500 requests remaining in current 300s window)."},
+		},
+		{
+			name:  "429 without exhausted RateLimit",
+			fault: hubtest.Fault{Status: 429, Error: "slow down"},
+			kind:  hub.KindRateLimited,
+			want:  []string{"Too Many Requests.", "slow down"},
+			not:   []string{"rate limit."},
+		},
+		{
+			name: "list of errors, header first, de-duplicated",
+			fault: hubtest.Fault{Status: 422, Error: "first", Body: `{"error":["first","second"," second "]}`,
+				Header: map[string]string{"Content-Type": "application/json"}},
+			want: []string{"first\nsecond"},
+			not:  []string{"second\nsecond"},
+		},
+		{
+			name:  "OAuth-style error",
+			fault: hubtest.Fault{Status: 422, Body: `{"error":"invalid_grant","error_description":"expired"}`},
+			want:  []string{"invalid_grant: expired"},
+		},
+		{
+			name:  "errors[].message",
+			fault: hubtest.Fault{Status: 422, Body: `{"errors":[{"message":"a"},{"message":"b"}]}`},
+			want:  []string{"a\nb"},
+		},
+		{
+			name:  "plain-text body",
+			fault: hubtest.Fault{Status: 500, Body: "upstream exploded", Header: map[string]string{"Content-Type": "text/plain"}},
+			want:  []string{"upstream exploded"},
+		},
+		{
+			name:  "HTML body is dropped",
+			fault: hubtest.Fault{Status: 500, Body: "<html>oops</html>", Header: map[string]string{"Content-Type": "text/html"}},
+			not:   []string{"oops"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := hubtest.New()
+			defer f.Close()
+			c, _ := client(f, f.Token)
+			c.Retries = 0
+			tc.fault.Method, tc.fault.PathPrefix = "GET", "/api/models/"
+			f.AddFault(tc.fault)
+			_, err := c.GetRepo(context.Background(), "model", "example-org", "m")
+			var e *hub.APIError
+			if !errors.As(err, &e) {
+				t.Fatalf("want *hub.APIError, got %T %v", err, err)
+			}
+			if e.Kind != tc.kind {
+				t.Errorf("kind %v, want %v", e.Kind, tc.kind)
+			}
+			msg := err.Error()
+			for _, w := range tc.want {
+				if !strings.Contains(msg, w) {
+					t.Errorf("error lacks %q:\n%s", w, err)
+				}
+			}
+			for _, w := range tc.not {
+				if strings.Contains(msg, w) {
+					t.Errorf("error has %q:\n%s", w, err)
+				}
+			}
+			if !strings.HasPrefix(msg, "GET "+f.URL+"/api/models/example-org/m?expand") {
+				t.Errorf("error does not start with the request: %s", msg)
+			}
+		})
+	}
+}
+
+func TestConflicts(t *testing.T) {
+	f := hubtest.New()
+	defer f.Close()
+	c, _ := client(f, f.Token)
+	c.Retries = 0
+	ctx := context.Background()
+	f.AddFault(hubtest.Fault{Method: "POST", PathPrefix: "/api/repos/create", Status: 409,
+		Error: "Cannot create repo: another conflicting operation is in progress"})
+	if err := c.CreateRepo(ctx, hub.Repo{Type: "model", Org: "example-org", Name: "m"}); err == nil || hub.IsConflict(err) {
+		t.Fatalf("the create race is not a name clash: %v", err)
+	}
+	if err := c.CreateRepo(ctx, hub.Repo{Type: "model", Org: "example-org", Name: "m"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CreateRepo(ctx, hub.Repo{Type: "model", Org: "example-org", Name: "m"}); !hub.IsConflict(err) {
+		t.Fatalf("want a name clash, got %v", err)
+	}
+}
+
+func TestWarnings(t *testing.T) {
+	f := hubtest.New()
+	defer f.Close()
+	c, _ := client(f, f.Token)
+	var got []string
+	c.Warn = func(_ context.Context, msg string) { got = append(got, msg) }
+	f.WarnHeaders = []string{"deprecation; this endpoint is old", "deprecation; said twice", "; no topic", "empty;"}
+	c.WhoAmI(context.Background())
+	c.WhoAmI(context.Background())
+	if want := []string{"this endpoint is old", "no topic"}; strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("warnings %q, want %q", got, want)
+	}
 }
 
 func TestWhoAmI(t *testing.T) {
@@ -201,7 +363,7 @@ func TestRetries(t *testing.T) {
 	}
 	_, err := c.WhoAmI(ctx)
 	var e *hub.APIError
-	if !asAPI(err, &e) || e.Status != http.StatusTooManyRequests {
+	if !errors.As(err, &e) || e.Status != http.StatusTooManyRequests {
 		t.Fatalf("want 429 after exhausting retries, got %v", err)
 	}
 }

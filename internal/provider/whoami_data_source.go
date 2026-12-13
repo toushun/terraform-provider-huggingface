@@ -51,7 +51,7 @@ func (d *whoAmIDataSource) Configure(_ context.Context, req datasource.Configure
 func (d *whoAmIDataSource) Read(ctx context.Context, _ datasource.ReadRequest, resp *datasource.ReadResponse) {
 	w, err := d.c.WhoAmI(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("whoami failed", err.Error())
+		addHubError(&resp.Diagnostics, "Reading whoami", err)
 		return
 	}
 	orgs := map[string]attr.Value{}

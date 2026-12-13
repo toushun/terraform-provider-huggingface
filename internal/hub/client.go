@@ -9,22 +9,21 @@
 //	GET    /api/{type}s/{namespace}/{repo}?expand[]=private&expand[]=gated
 //	GET    /api/whoami-v2
 //
-// Auth is "Authorization: Bearer <token>". Errors carry X-Error-Code
-// (e.g. RepoNotFound) and X-Error-Message headers and a {"error": "..."} body.
+// Auth is "Authorization: Bearer <token>". Errors are read as huggingface_hub
+// reads them; see errors.go.
 package hub
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -59,36 +58,6 @@ type Org struct {
 	RoleInOrg string
 }
 
-// APIError is any non-2xx answer from the Hub.
-type APIError struct {
-	Status  int
-	Code    string // X-Error-Code, e.g. RepoNotFound
-	Message string // X-Error-Message or the body's "error"
-	Method  string
-	Path    string
-}
-
-func (e *APIError) Error() string {
-	msg := e.Message
-	if e.Code != "" {
-		msg = e.Code + ": " + msg
-	}
-	return fmt.Sprintf("%s %s: HTTP %d: %s", e.Method, e.Path, e.Status, msg)
-}
-
-// IsNotFound: the Hub answers 404 for a repo that does not exist or that the
-// token cannot see; the two are indistinguishable by design.
-func IsNotFound(err error) bool {
-	var e *APIError
-	return errors.As(err, &e) && e.Status == http.StatusNotFound
-}
-
-// IsConflict: 409 from repos/create means the repo already exists.
-func IsConflict(err error) bool {
-	var e *APIError
-	return errors.As(err, &e) && e.Status == http.StatusConflict
-}
-
 type Client struct {
 	BaseURL   string // https://huggingface.co
 	Token     string
@@ -101,6 +70,12 @@ type Client struct {
 	MaxWait time.Duration
 	// Sleep is swapped out by tests.
 	Sleep func(context.Context, time.Duration) error
+	// Warn receives the Hub's X-HF-Warning messages, the first one per
+	// topic only (as huggingface_hub's _warn_on_warning_headers logs them).
+	Warn func(ctx context.Context, msg string)
+
+	warnMu     sync.Mutex
+	warnTopics map[string]bool
 }
 
 func New(baseURL, token, userAgent string) *Client {
@@ -112,6 +87,32 @@ func New(baseURL, token, userAgent string) *Client {
 		Retries:   5,
 		MaxWait:   5 * time.Minute, // the Hub's rate-limit window is 300 s
 		Sleep:     sleepCtx,
+	}
+}
+
+// warn passes on "X-HF-Warning: topic; message" headers once per topic.
+func (c *Client) warn(ctx context.Context, headers []string) {
+	if c.Warn == nil {
+		return
+	}
+	for _, h := range headers {
+		topic, msg, ok := strings.Cut(h, ";")
+		if !ok {
+			topic, msg = "", h
+		}
+		topic, msg = strings.TrimSpace(topic), strings.TrimSpace(msg)
+		c.warnMu.Lock()
+		seen := c.warnTopics[topic]
+		if !seen && msg != "" {
+			if c.warnTopics == nil {
+				c.warnTopics = map[string]bool{}
+			}
+			c.warnTopics[topic] = true
+		}
+		c.warnMu.Unlock()
+		if !seen && msg != "" {
+			c.Warn(ctx, msg)
+		}
 	}
 }
 
@@ -288,9 +289,6 @@ func gatedFromAPI(raw json.RawMessage) (string, error) {
 	return "", fmt.Errorf("unexpected gated value from the Hub: %s", raw)
 }
 
-// The create-repo race huggingface_hub also retries on.
-const conflictingOp = "another conflicting operation is in progress"
-
 func (c *Client) do(ctx context.Context, method, path string, q url.Values, in, out any) error {
 	var payload []byte
 	if in != nil {
@@ -327,6 +325,7 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, in, 
 		if err != nil {
 			return err
 		}
+		c.warn(ctx, resp.Header.Values("X-HF-Warning"))
 		if resp.StatusCode/100 == 2 {
 			if out == nil || len(body) == 0 {
 				return nil
@@ -336,16 +335,7 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, in, 
 			}
 			return nil
 		}
-		apiErr := &APIError{Status: resp.StatusCode, Code: resp.Header.Get("X-Error-Code"),
-			Message: resp.Header.Get("X-Error-Message"), Method: method, Path: path}
-		var eb struct {
-			Error string `json:"error"`
-		}
-		if json.Unmarshal(body, &eb) == nil && eb.Error != "" {
-			apiErr.Message = eb.Error
-		} else if apiErr.Message == "" {
-			apiErr.Message = strings.TrimSpace(string(body))
-		}
+		apiErr := newAPIError(req, resp, body)
 		wait, retry := c.retryAfter(resp, apiErr, attempt)
 		if !retry {
 			return apiErr
@@ -356,9 +346,6 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, in, 
 	}
 }
 
-// RateLimit: "api";r=<remaining>;t=<seconds until reset> (IETF draft 09).
-var rateLimitRe = regexp.MustCompile(`"\w+"\s*;\s*r\s*=\s*(\d+)\s*;\s*t\s*=\s*(\d+)`)
-
 func (c *Client) retryAfter(resp *http.Response, e *APIError, attempt int) (time.Duration, bool) {
 	if attempt >= c.Retries {
 		return 0, false
@@ -368,13 +355,12 @@ func (c *Client) retryAfter(resp *http.Response, e *APIError, attempt int) (time
 	switch {
 	case e.Status == http.StatusTooManyRequests:
 		wait = backoff
-		if m := rateLimitRe.FindStringSubmatch(resp.Header.Get("RateLimit")); m != nil && m[1] == "0" {
-			s, _ := strconv.Atoi(m[2])
-			wait = time.Duration(s+1) * time.Second
+		if rl := e.RateLimit; rl != nil && rl.Remaining == 0 {
+			wait = time.Duration(rl.ResetSeconds+1) * time.Second
 		} else if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil {
 			wait = time.Duration(s) * time.Second
 		}
-	case e.Status == http.StatusConflict && strings.Contains(e.Message, conflictingOp):
+	case e.Status == http.StatusConflict && strings.Contains(e.ServerMessage, conflictingOp):
 		wait = backoff
 	case e.Method != http.MethodPost && (e.Status == http.StatusBadGateway ||
 		e.Status == http.StatusServiceUnavailable || e.Status == http.StatusGatewayTimeout):

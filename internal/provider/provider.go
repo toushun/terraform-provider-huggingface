@@ -75,6 +75,7 @@ func (p *hfProvider) Configure(ctx context.Context, req provider.ConfigureReques
 		endpoint = defaultEndpoint
 	}
 	c := hub.New(endpoint, token, "terraform-provider-huggingface/"+p.version)
+	c.Warn = logWarning
 	resp.ResourceData = c
 	resp.DataSourceData = c
 }

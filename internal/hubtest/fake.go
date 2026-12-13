@@ -35,14 +35,21 @@ type Fake struct {
 	Calls []Call
 	// Faults are answered, in order, before the real handler runs.
 	Faults []Fault
+	// WarnHeaders are sent as X-HF-Warning on every answer.
+	WarnHeaders []string
+	nreq        int
 }
 
 // Fault makes the next request that matches Method and PathPrefix fail.
+// By default the answer looks like the Hub's: X-Error-Message and a
+// {"error": ...} body; Code adds X-Error-Code, Body replaces the body.
 type Fault struct {
 	Method, PathPrefix string
 	Status             int
 	Header             map[string]string
+	Code               string
 	Error              string
+	Body               string // sent verbatim when set, with Header's Content-Type
 }
 
 func New() *Fake {
@@ -119,6 +126,11 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	f.Calls = append(f.Calls, Call{Method: r.Method, Path: r.URL.Path, Body: body})
+	f.nreq++
+	w.Header().Set("X-Request-Id", fmt.Sprintf("Root=1-fake-%d", f.nreq))
+	for _, h := range f.WarnHeaders {
+		w.Header().Add("X-HF-Warning", h)
+	}
 	w.Header().Set("RateLimit", `"api";r=999;t=100`)
 	w.Header().Set("RateLimit-Policy", `"fixed window";"api";q=1000;w=300`)
 
@@ -128,7 +140,15 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			for k, v := range x.Header {
 				w.Header().Set(k, v)
 			}
-			fail(w, x.Status, "", x.Error)
+			if x.Body != "" {
+				if x.Error != "" {
+					w.Header().Set("X-Error-Message", x.Error)
+				}
+				w.WriteHeader(x.Status)
+				w.Write([]byte(x.Body))
+				return
+			}
+			fail(w, x.Status, x.Code, x.Error)
 			return
 		}
 	}

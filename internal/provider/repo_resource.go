@@ -140,7 +140,7 @@ func (r *repoResource) Create(ctx context.Context, req resource.CreateRequest, r
 		return
 	}
 	if err != nil {
-		resp.Diagnostics.AddError("Creating repo failed", err.Error())
+		addHubError(&resp.Diagnostics, "Creating repo", err)
 		return
 	}
 	plan.ID = types.StringValue(plan.id())
@@ -153,7 +153,7 @@ func (r *repoResource) Create(ctx context.Context, req resource.CreateRequest, r
 		s.Gated = plan.Gated.ValueStringPointer()
 	}
 	if err := r.c.UpdateSettings(ctx, typ, org, name, s); err != nil {
-		resp.Diagnostics.AddError("Repo created, but setting gated/discussions_disabled failed", err.Error())
+		addHubError(&resp.Diagnostics, "Repo created, but setting gated/discussions_disabled", err)
 	}
 }
 
@@ -165,12 +165,13 @@ func (r *repoResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 	}
 	got, err := r.c.GetRepo(ctx, st.Type.ValueString(), st.Organization.ValueString(), st.Name.ValueString())
 	if hub.IsNotFound(err) {
-		// Deleted outside Terraform (or no longer visible to this token).
+		// Deleted outside Terraform, or no longer visible to this token (the
+		// Hub does not tell the two apart).
 		resp.State.RemoveResource(ctx)
 		return
 	}
 	if err != nil {
-		resp.Diagnostics.AddError("Reading repo failed", err.Error())
+		addHubError(&resp.Diagnostics, "Reading repo", err)
 		return
 	}
 	if !strings.EqualFold(got.Org+"/"+got.Name, st.Organization.ValueString()+"/"+st.Name.ValueString()) {
@@ -208,7 +209,7 @@ func (r *repoResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	}
 	// deletion_protection lives only in state: no call for it.
 	if err := r.c.UpdateSettings(ctx, plan.Type.ValueString(), plan.Organization.ValueString(), plan.Name.ValueString(), s); err != nil {
-		resp.Diagnostics.AddError("Updating repo settings failed", err.Error())
+		addHubError(&resp.Diagnostics, "Updating repo settings", err)
 		return
 	}
 	plan.ID = types.StringValue(plan.id())
@@ -229,7 +230,7 @@ func (r *repoResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 	}
 	err := r.c.DeleteRepo(ctx, st.Type.ValueString(), st.Organization.ValueString(), st.Name.ValueString())
 	if err != nil && !hub.IsNotFound(err) {
-		resp.Diagnostics.AddError("Deleting repo failed", err.Error())
+		addHubError(&resp.Diagnostics, "Deleting repo", err)
 	}
 }
 
