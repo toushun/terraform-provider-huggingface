@@ -1,0 +1,66 @@
+# The release: built, checksummed and signed as the Terraform Registry
+# takes them (registry docs, "Publish providers"); HashiCorp's
+# terraform-provider-scaffolding-framework config, less its go mod tidy
+# hook (a release builds the tagged tree as it is) and its main.commit
+# ldflag (main.go has no such variable).
+version: 2
+builds:
+- env:
+    # A static binary: Terraform runs it wherever the CLI runs.
+    - CGO_ENABLED=0
+  mod_timestamp: '{{ .CommitTimestamp }}'
+  flags:
+    - -trimpath
+  ldflags:
+    - '-s -w -X main.version={{.Version}}'
+  goos:
+    - freebsd
+    - windows
+    - linux
+    - darwin
+  goarch:
+    - amd64
+    - '386'
+    - arm
+    - arm64
+    - s390x
+  ignore:
+    - goos: darwin
+      goarch: '386'
+    - goos: darwin
+      goarch: s390x
+    - goos: freebsd
+      goarch: s390x
+    - goos: windows
+      goarch: arm
+    - goos: windows
+      goarch: s390x
+  binary: '{{ .ProjectName }}_v{{ .Version }}'
+archives:
+- formats:
+  - zip
+  name_template: '{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}'
+checksum:
+  extra_files:
+    - glob: 'terraform-registry-manifest.json'
+      name_template: '{{ .ProjectName }}_{{ .Version }}_manifest.json'
+  name_template: '{{ .ProjectName }}_{{ .Version }}_SHA256SUMS'
+  algorithm: sha256
+# The registry wants a binary (not ASCII-armoured) detached signature of
+# the checksums, by an RSA or DSA key it holds the public half of.
+signs:
+  - artifacts: checksum
+    args:
+      - "--batch"
+      - "--local-user"
+      - "{{ .Env.GPG_FINGERPRINT }}"
+      - "--output"
+      - "${signature}"
+      - "--detach-sign"
+      - "${artifact}"
+release:
+  extra_files:
+    - glob: 'terraform-registry-manifest.json'
+      name_template: '{{ .ProjectName }}_{{ .Version }}_manifest.json'
+changelog:
+  disable: true
