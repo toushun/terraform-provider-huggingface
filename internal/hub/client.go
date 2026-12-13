@@ -4,6 +4,7 @@
 // Endpoints (from huggingface_hub hf_api.py and https://huggingface.co/.well-known/openapi.json):
 //
 //	POST   /api/repos/create                      {"name","organization","type","visibility"[,"sdk"]}
+//	POST   /api/repos/move                        {"fromRepo","toRepo","type"}
 //	DELETE /api/repos/delete                      {"name","organization","type"}
 //	PUT    /api/{type}s/{namespace}/{repo}/settings {"visibility","gated","discussionsDisabled"}
 //	GET    /api/{type}s/{namespace}/{repo}?expand[]=private&expand[]=gated
@@ -17,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -170,6 +172,25 @@ func (c *Client) DeleteRepo(ctx context.Context, typ, org, name string) error {
 	}
 	body := map[string]any{"name": name, "organization": org, "type": typ}
 	return c.do(ctx, http.MethodDelete, "/api/repos/delete", nil, body, nil)
+}
+
+// MoveRepo sends POST /api/repos/move: a rename, a transfer to another
+// namespace, or both. The Hub redirects the old name to the new one until
+// the old name is used again. The type cannot change.
+func (c *Client) MoveRepo(ctx context.Context, typ, fromOrg, fromName, toOrg, toName string) error {
+	if err := checkRepo(typ, fromOrg, fromName); err != nil {
+		return err
+	}
+	if err := checkRepo(typ, toOrg, toName); err != nil {
+		return err
+	}
+	body := map[string]any{"fromRepo": fromOrg + "/" + fromName, "toRepo": toOrg + "/" + toName, "type": typ}
+	err := c.do(ctx, http.MethodPost, "/api/repos/move", nil, body, nil)
+	var e *APIError
+	if errors.As(err, &e) {
+		e.Note = "For additional documentation please see https://hf.co/docs/hub/repositories-settings#renaming-or-transferring-a-repo."
+	}
+	return err
 }
 
 // UpdateSettings sends PUT /api/{type}s/{org}/{name}/settings with only the

@@ -32,6 +32,9 @@ type Fake struct {
 
 	mu    sync.Mutex
 	Repos map[string]*Repo // "type/org/name"
+	// Moved maps a moved repo's old key to its new one; GETs of the old
+	// name are redirected (307), as the Hub does.
+	Moved map[string]string
 	Calls []Call
 	// Faults are answered, in order, before the real handler runs.
 	Faults []Fault
@@ -54,7 +57,7 @@ type Fault struct {
 }
 
 func New() *Fake {
-	f := &Fake{Token: "hf_fake", User: "example-user", Orgs: []string{"example-org"}, Repos: map[string]*Repo{}}
+	f := &Fake{Token: "hf_fake", User: "example-user", Orgs: []string{"example-org", "other-org"}, Repos: map[string]*Repo{}, Moved: map[string]string{}}
 	f.Server = httptest.NewServer(http.HandlerFunc(f.serve))
 	return f
 }
@@ -79,6 +82,16 @@ func (f *Fake) Delete(key string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	delete(f.Repos, key)
+}
+
+// Move moves a repo the way POST /api/repos/move does, as if someone did it
+// outside Terraform.
+func (f *Fake) Move(fromKey, toKey string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Repos[toKey] = f.Repos[fromKey]
+	delete(f.Repos, fromKey)
+	f.Moved[fromKey] = toKey
 }
 
 func (f *Fake) AddFault(x Fault) {
@@ -214,7 +227,50 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.Repos[key] = &Repo{Private: body["visibility"] == "private", Gated: false, SDK: sdk}
+		delete(f.Moved, key) // a new repo takes the name back from a redirect
 		ok(w, map[string]any{"url": url, "name": org + "/" + name, "id": "0123456789abcdef01234567"})
+
+	case r.Method == http.MethodPost && r.URL.Path == "/api/repos/move":
+		if !authed {
+			fail(w, 401, "", "Invalid username or password.")
+			return
+		}
+		from, _ := body["fromRepo"].(string)
+		to, _ := body["toRepo"].(string)
+		typ, _ := body["type"].(string)
+		if typ == "" {
+			typ = "model"
+		}
+		fromOrg, _, ok1 := strings.Cut(from, "/")
+		toOrg, _, ok2 := strings.Cut(to, "/")
+		if !ok1 || !ok2 {
+			fail(w, 400, "", "Invalid repo name")
+			return
+		}
+		fromKey, toKey := typ+"/"+from, typ+"/"+to
+		repo, exists := f.Repos[fromKey]
+		if !exists {
+			fail(w, 404, "RepoNotFound", "Repository not found")
+			return
+		}
+		if !f.member(fromOrg) || !f.member(toOrg) {
+			fail(w, 403, "", "You don't have the rights to move this repo to "+toOrg)
+			return
+		}
+		if _, taken := f.Repos[toKey]; taken {
+			fail(w, 409, "", "You already have a "+typ+" repo named "+to)
+			return
+		}
+		delete(f.Repos, fromKey)
+		delete(f.Moved, toKey)
+		f.Repos[toKey] = repo
+		f.Moved[fromKey] = toKey
+		for old, cur := range f.Moved {
+			if cur == fromKey {
+				f.Moved[old] = toKey
+			}
+		}
+		ok(w, map[string]any{})
 
 	case r.Method == http.MethodDelete && r.URL.Path == "/api/repos/delete":
 		if !authed {
@@ -243,6 +299,15 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		key := typ + "/" + org + "/" + name
 		repo, exists := f.Repos[key]
+		if to, moved := f.Moved[key]; !exists && moved && r.Method == http.MethodGet {
+			u := *r.URL
+			u.Path = "/api/" + to[:strings.Index(to, "/")] + "s/" + to[strings.Index(to, "/")+1:]
+			if rest != "" {
+				u.Path += "/" + rest
+			}
+			http.Redirect(w, r, u.RequestURI(), http.StatusTemporaryRedirect)
+			return
+		}
 		if !exists || (repo.Private && !authed) {
 			if !authed {
 				// What the real Hub answers anonymous callers for a missing repo.

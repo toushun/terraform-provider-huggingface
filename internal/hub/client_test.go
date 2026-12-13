@@ -312,7 +312,7 @@ func TestWhoAmI(t *testing.T) {
 		t.Fatal(err)
 	}
 	if w.Name != "example-user" || w.Type != "user" || w.TokenRole != "fineGrained" || w.TokenName != "terraform" ||
-		len(w.Orgs) != 1 || w.Orgs[0] != (hub.Org{Name: "example-org", RoleInOrg: "admin"}) {
+		len(w.Orgs) != 2 || w.Orgs[0] != (hub.Org{Name: "example-org", RoleInOrg: "admin"}) {
 		t.Fatalf("%+v", w)
 	}
 }
@@ -496,5 +496,45 @@ func TestBadInput(t *testing.T) {
 	}
 	if err := c.UpdateSettings(ctx, "dataset", "o", "n", hub.Settings{Gated: ptr("maybe")}); err == nil {
 		t.Fatal("bad gated accepted")
+	}
+}
+
+func TestMoveRepo(t *testing.T) {
+	f := hubtest.New()
+	defer f.Close()
+	c, _ := client(f, f.Token)
+	ctx := context.Background()
+	if err := c.CreateRepo(ctx, hub.Repo{Type: "space", Org: "example-org", Name: "a", SpaceSDK: "static"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.MoveRepo(ctx, "space", "example-org", "a", "other-org", "b"); err != nil {
+		t.Fatal(err)
+	}
+	last := f.Calls[len(f.Calls)-1]
+	if last.Method != "POST" || last.Path != "/api/repos/move" || fmt.Sprint(last.Body) != fmt.Sprint(map[string]any{
+		"fromRepo": "example-org/a", "toRepo": "other-org/b", "type": "space"}) {
+		t.Fatalf("move request: %+v", last)
+	}
+	// The old name redirects; GetRepo follows and reports where the repo is.
+	r, err := c.GetRepo(ctx, "space", "example-org", "a")
+	if err != nil || r.Org != "other-org" || r.Name != "b" || r.SpaceSDK != "static" {
+		t.Fatalf("read via the old name: %+v, %v", r, err)
+	}
+	err = c.MoveRepo(ctx, "space", "example-org", "a", "other-org", "c")
+	if !hub.IsNotFound(err) || !strings.HasSuffix(err.Error(),
+		"\nFor additional documentation please see https://hf.co/docs/hub/repositories-settings#renaming-or-transferring-a-repo.") {
+		t.Fatalf("move of a missing repo: %v", err)
+	}
+	if err := c.MoveRepo(ctx, "space", "other-org", "b", "other-org", "b--c"); err == nil {
+		t.Fatal("bad target name accepted")
+	}
+	// A POST: not re-sent after a 5xx, since the move may have happened.
+	f.AddFault(hubtest.Fault{Method: "POST", PathPrefix: "/api/repos/move", Status: 502})
+	n := f.CallsTo("POST", "/api/repos/move")
+	if err := c.MoveRepo(ctx, "space", "other-org", "b", "other-org", "c"); err == nil {
+		t.Fatal("502 on move must fail")
+	}
+	if f.CallsTo("POST", "/api/repos/move") != n+1 {
+		t.Fatal("move was re-sent after a 502")
 	}
 }

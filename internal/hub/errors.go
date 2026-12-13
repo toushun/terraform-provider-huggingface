@@ -74,6 +74,8 @@ type APIError struct {
 	RequestID     string
 	// RateLimit is set when a 429 came with RateLimit headers.
 	RateLimit *RateLimit
+	// Note is the caller's addition (append_to_message in the library).
+	Note string
 }
 
 func (e *APIError) Error() string {
@@ -90,6 +92,9 @@ func (e *APIError) Error() string {
 	}
 	if e.ServerMessage != "" && !strings.Contains(strings.ToLower(e.hint()), strings.ToLower(e.ServerMessage)) {
 		b.WriteString("\n\n" + e.ServerMessage)
+	}
+	if e.Note != "" {
+		b.WriteString("\n" + e.Note)
 	}
 	return b.String()
 }

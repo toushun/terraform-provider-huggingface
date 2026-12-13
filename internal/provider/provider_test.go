@@ -7,12 +7,12 @@ package provider
 import (
 	"fmt"
 	"regexp"
-	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
 	"github.com/toushun/terraform-provider-huggingface/internal/hubtest"
@@ -27,9 +27,9 @@ func providerBlock(f *hubtest.Fake) string {
 }
 
 type repoCfg struct {
-	Type, Name, Gated, SDK string
-	Private, Discussions   bool
-	Protect                *bool
+	Type, Org, Name, Gated, SDK string
+	Private, Discussions        bool
+	Protect                     *bool
 }
 
 func (c repoCfg) hcl(f *hubtest.Fake) string {
@@ -37,15 +37,19 @@ func (c repoCfg) hcl(f *hubtest.Fake) string {
 	if typ == "" {
 		typ = "dataset"
 	}
+	org := c.Org
+	if org == "" {
+		org = "example-org"
+	}
 	s := providerBlock(f) + fmt.Sprintf(`
 resource "huggingface_repo" "r" {
   type                 = %q
-  organization         = "example-org"
+  organization         = %q
   name                 = %q
   private              = %t
   gated                = %q
   discussions_disabled = %t
-`, typ, c.Name, c.Private, c.Gated, c.Discussions)
+`, typ, org, c.Name, c.Private, c.Gated, c.Discussions)
 	if c.SDK != "" {
 		s += fmt.Sprintf("  space_sdk = %q\n", c.SDK)
 	}
@@ -149,8 +153,8 @@ func TestDeletionProtection(t *testing.T) {
 		Steps: []resource.TestStep{
 			{Config: protected, Check: resource.TestCheckResourceAttr("huggingface_repo.r", "deletion_protection", "true")},
 			{
-				// A rename is a replacement, so it hits the guard too.
-				Config:      repoCfg{Name: "renamed", Gated: "off"}.hcl(f),
+				// A type change is a replacement, so it hits the guard too.
+				Config:      repoCfg{Type: "model", Name: "keep", Gated: "off"}.hcl(f),
 				ExpectError: regexp.MustCompile(`deletion_protection is on`),
 			},
 			{Config: protected, Destroy: true, ExpectError: regexp.MustCompile(`deletion_protection is on`)},
@@ -313,9 +317,7 @@ func TestRefreshErrors(t *testing.T) {
 func TestNameValidation(t *testing.T) {
 	f := hubtest.New()
 	defer f.Close()
-	withOrg := func(org, name string) string {
-		return strings.Replace(repoCfg{Name: name, Gated: "off"}.hcl(f), `"example-org"`, fmt.Sprintf("%q", org), 1)
-	}
+	withOrg := func(org, name string) string { return repoCfg{Org: org, Name: name, Gated: "off"}.hcl(f) }
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: factories,
 		Steps: []resource.TestStep{
@@ -332,5 +334,72 @@ func TestNameValidation(t *testing.T) {
 	})
 	if len(f.Calls) != 0 {
 		t.Fatalf("requests were sent: %+v", f.Calls)
+	}
+}
+
+// TestMove: a change of name or organization moves the repo in place
+// (POST /api/repos/move), even under deletion_protection, which only
+// guards against deletion.
+func TestMove(t *testing.T) {
+	f := hubtest.New()
+	defer f.Close()
+	f.Put("dataset/example-org/taken", hubtest.Repo{Gated: false})
+	update := plancheck.ExpectResourceAction("huggingface_repo.r", plancheck.ResourceActionUpdate)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		CheckDestroy:             fakeLacks(f, "dataset/other-org/b"),
+		Steps: []resource.TestStep{
+			{Config: repoCfg{Name: "a", Gated: "off"}.hcl(f)},
+			{
+				// Rename and a settings change in one apply.
+				Config:           repoCfg{Name: "b", Gated: "manual"}.hcl(f),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{update}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("huggingface_repo.r", "id", "dataset/example-org/b"),
+					fakeHas(f, "dataset/example-org/b", hubtest.Repo{Gated: "manual"}),
+					fakeLacks(f, "dataset/example-org/a"),
+				),
+			},
+			{
+				// Transfer to another organization.
+				Config:           repoCfg{Org: "other-org", Name: "b", Gated: "manual"}.hcl(f),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{update}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("huggingface_repo.r", "id", "dataset/other-org/b"),
+					fakeHas(f, "dataset/other-org/b", hubtest.Repo{Gated: "manual"}),
+				),
+			},
+			{
+				// Moved outside Terraform: the Hub redirects the old name, the
+				// refresh follows it, and the apply moves the repo back.
+				PreConfig:        func() { f.Move("dataset/other-org/b", "dataset/example-org/c") },
+				Config:           repoCfg{Org: "other-org", Name: "b", Gated: "manual"}.hcl(f),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{update}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					fakeHas(f, "dataset/other-org/b", hubtest.Repo{Gated: "manual"}),
+					fakeLacks(f, "dataset/example-org/c"),
+				),
+			},
+			{
+				Config:      repoCfg{Name: "taken", Gated: "manual"}.hcl(f),
+				ExpectError: regexp.MustCompile(`Cannot move repo: the new name is taken`),
+			},
+			{
+				Config:      repoCfg{Org: "someone-else", Name: "b", Gated: "manual"}.hcl(f),
+				ExpectError: regexp.MustCompile(`(?s)Moving repo: permission denied.*renaming-or-transferring-a-repo`),
+			},
+			{
+				// The failed moves left the state as it was: nothing to do.
+				Config:   repoCfg{Org: "other-org", Name: "b", Gated: "manual"}.hcl(f),
+				PlanOnly: true,
+			},
+			{Config: repoCfg{Org: "other-org", Name: "b", Gated: "manual", Protect: off}.hcl(f)},
+		},
+	})
+	if n := f.CallsTo("POST", "/api/repos/create"); n != 1 {
+		t.Fatalf("want one create, got %d", n)
+	}
+	if n := f.CallsTo("POST", "/api/repos/move"); n != 5 {
+		t.Fatalf("want 5 move calls (3 good, 2 refused), got %d", n)
 	}
 }
