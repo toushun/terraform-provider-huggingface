@@ -32,12 +32,12 @@ func (d *whoAmIDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 	resp.Schema = schema.Schema{
 		Description: "The identity behind the provider's token (GET /api/whoami-v2; heavily rate-limited by the Hub).",
 		Attributes: map[string]schema.Attribute{
-			"name":       schema.StringAttribute{Computed: true},
-			"fullname":   schema.StringAttribute{Computed: true},
-			"type":       schema.StringAttribute{Computed: true},
-			"orgs":       schema.MapAttribute{Computed: true, ElementType: types.StringType, Description: "organization name -> role in it"},
-			"token_name": schema.StringAttribute{Computed: true},
-			"token_role": schema.StringAttribute{Computed: true, Description: "read, write or fineGrained"},
+			"name":       schema.StringAttribute{Computed: true, Description: "User (or organization) name: the namespace for its own repos."},
+			"fullname":   schema.StringAttribute{Computed: true, Description: "Display name."},
+			"type":       schema.StringAttribute{Computed: true, Description: "Account type, e.g. user or org."},
+			"orgs":       schema.MapAttribute{Computed: true, ElementType: types.StringType, Description: "Organization name -> the account's role in it (e.g. admin, write, contributor, read)."},
+			"token_name": schema.StringAttribute{Computed: true, Description: "The token's display name."},
+			"token_role": schema.StringAttribute{Computed: true, Description: "read, write or fineGrained."},
 		},
 	}
 }

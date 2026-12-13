@@ -34,11 +34,13 @@ func (p *hfProvider) Metadata(_ context.Context, _ provider.MetadataRequest, res
 
 func (p *hfProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Manages Hugging Face Hub repositories.",
+		Description: "Manages Hugging Face Hub repositories (models, datasets and spaces): creation, " +
+			"visibility, gating, discussions, renames and transfers, and deletion.",
 		Attributes: map[string]schema.Attribute{
 			"token": schema.StringAttribute{
 				Optional: true, Sensitive: true,
-				Description: "Hub access token (needs write on the namespaces managed). Falls back to HF_TOKEN.",
+				Description: "Hub access token. Falls back to the HF_TOKEN environment variable. It needs write " +
+					"access to the namespaces whose repos it manages.",
 			},
 			"endpoint": schema.StringAttribute{
 				Optional:    true,

@@ -10,6 +10,9 @@ import (
 	"github.com/toushun/terraform-provider-huggingface/internal/provider"
 )
 
+// Generate docs/ from the schema, examples/ and templates/:
+//go:generate go run github.com/hashicorp/terraform-plugin-docs/cmd/tfplugindocs@v0.25.0 generate --provider-name huggingface
+
 var version = "dev"
 
 func main() {

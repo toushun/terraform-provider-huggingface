@@ -76,30 +76,33 @@ func (r *repoResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 					"the Hub redirects the old name until it is used again.",
 			},
 			"visibility": schema.StringAttribute{
-				Required:   true,
-				Validators: []validator.String{stringvalidator.OneOf(hub.Visibilities...)},
-				Description: "public, private, or (spaces only) protected: the app is public, the files are not. " +
-					"Sent as huggingface_hub's create_repo and update_repo_settings send it.",
+				Required:    true,
+				Validators:  []validator.String{stringvalidator.OneOf(hub.Visibilities...)},
+				Description: "public, private, or (spaces only) protected: the app is public, its files are not.",
 			},
 			"gated": schema.StringAttribute{
-				Required:    true,
-				Validators:  []validator.String{stringvalidator.OneOf("off", "auto", "manual")},
-				Description: "Access requests: off, auto (approved automatically) or manual. Spaces: off only.",
+				Required:   true,
+				Validators: []validator.String{stringvalidator.OneOf("off", "auto", "manual")},
+				Description: "Access requests: off, auto (approved automatically) or manual (approved by the " +
+					"repo's authors). Spaces cannot be gated: off only.",
 			},
 			"discussions_disabled": schema.BoolAttribute{
 				Required: true,
-				Description: "The Hub accepts this setting but never returns it, so drift made outside " +
-					"Terraform is not detected; every apply after an import writes it once.",
+				Description: "Turns off the Community tab (discussions and pull requests). The Hub accepts this " +
+					"setting but never returns it, so a change made outside Terraform is not detected; the first " +
+					"apply after an import writes it.",
 			},
 			"space_sdk": schema.StringAttribute{
 				Optional: true, PlanModifiers: replace,
-				Validators:  []validator.String{stringvalidator.OneOf(hub.SpaceSDKs...)},
-				Description: "Spaces only, and required for them. Changing it replaces the space.",
+				Validators: []validator.String{stringvalidator.OneOf(hub.SpaceSDKs...)},
+				Description: "gradio, streamlit, docker or static. Spaces only, and required for them. static is " +
+					"free; the others run on compute and may need a paid plan. Changing it replaces the space.",
 			},
 			"deletion_protection": schema.BoolAttribute{
 				Optional: true, Computed: true, Default: booldefault.StaticBool(true),
-				Description: "While true, destroy (and therefore replacement) fails instead of deleting the repo " +
-					"and its data. Set false and apply before destroying.",
+				Description: "Default true. While true, destroy (and so replacement, after a change of type or " +
+					"space_sdk) fails instead of deleting the repo and its files. Set false and apply before " +
+					"destroying. Held in the Terraform state only; renames and transfers are not deletions.",
 			},
 		},
 	}
