@@ -7,6 +7,7 @@ package provider
 import (
 	"fmt"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
@@ -304,5 +305,32 @@ func TestRefreshErrors(t *testing.T) {
 	})
 	if n := f.CallsTo("POST", "/api/repos/create"); n != 1 {
 		t.Fatalf("want one create, got %d", n)
+	}
+}
+
+// TestNameValidation: validate_repo_id's rules fail the plan, before any
+// request.
+func TestNameValidation(t *testing.T) {
+	f := hubtest.New()
+	defer f.Close()
+	withOrg := func(org, name string) string {
+		return strings.Replace(repoCfg{Name: name, Gated: "off"}.hcl(f), `"example-org"`, fmt.Sprintf("%q", org), 1)
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{Config: withOrg("example-org", "foo--bar"), PlanOnly: true, ExpectError: regexp.MustCompile(`Cannot have -- or .. in repo_id: 'foo--bar'`)},
+			{Config: withOrg("example-org", "foo.git"), PlanOnly: true, ExpectError: regexp.MustCompile(`Repo_id cannot end by '.git'`)},
+			{Config: withOrg("example-org", "a/b"), PlanOnly: true, ExpectError: regexp.MustCompile(`A repo name cannot contain '/'`)},
+			{Config: withOrg("example-org", "-x"), PlanOnly: true, ExpectError: regexp.MustCompile(`Invalid repo name`)},
+			{Config: withOrg("-org", "x"), PlanOnly: true, ExpectError: regexp.MustCompile(`Invalid namespace`)},
+			{
+				Config: withOrg("example-org", "x"), ResourceName: "huggingface_repo.r", ImportState: true,
+				ImportStateId: "dataset/example-org/x--y", ExpectError: regexp.MustCompile(`Cannot have -- or ..`),
+			},
+		},
+	})
+	if len(f.Calls) != 0 {
+		t.Fatalf("requests were sent: %+v", f.Calls)
 	}
 }

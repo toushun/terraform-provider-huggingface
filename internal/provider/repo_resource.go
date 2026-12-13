@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -49,9 +48,6 @@ func (r *repoResource) Metadata(_ context.Context, req resource.MetadataRequest,
 	resp.TypeName = req.ProviderTypeName + "_repo"
 }
 
-// Hub repo names: letters, digits, '-', '_', '.'; at most 96 characters.
-var nameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$`)
-
 func (r *repoResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	replace := []planmodifier.String{stringplanmodifier.RequiresReplace()}
 	resp.Schema = schema.Schema{
@@ -69,11 +65,12 @@ func (r *repoResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			},
 			"organization": schema.StringAttribute{
 				Required: true, PlanModifiers: replace,
+				Validators:  []validator.String{validNamespace},
 				Description: "Owning namespace (organization or user). Changing it replaces the repo.",
 			},
 			"name": schema.StringAttribute{
 				Required: true, PlanModifiers: replace,
-				Validators:  []validator.String{stringvalidator.RegexMatches(nameRe, "letters, digits, '-', '_', '.', at most 96")},
+				Validators:  []validator.String{validName},
 				Description: "Repo name. Changing it replaces the repo.",
 			},
 			"private": schema.BoolAttribute{Required: true},
@@ -236,9 +233,12 @@ func (r *repoResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 
 func (r *repoResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	parts := strings.Split(req.ID, "/")
-	if len(parts) != 3 || parts[1] == "" || parts[2] == "" ||
-		(parts[0] != "model" && parts[0] != "dataset" && parts[0] != "space") {
+	if len(parts) != 3 || (parts[0] != "model" && parts[0] != "dataset" && parts[0] != "space") {
 		resp.Diagnostics.AddError("Bad import ID", "Want type/organization/name, e.g. dataset/example-org/my-dataset; got "+req.ID)
+		return
+	}
+	if err := hub.ValidateRepoID(parts[1] + "/" + parts[2]); err != nil {
+		resp.Diagnostics.AddError("Bad import ID", err.Error())
 		return
 	}
 	for attr, v := range map[string]string{"id": req.ID, "type": parts[0], "organization": parts[1], "name": parts[2]} {

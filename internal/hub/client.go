@@ -148,7 +148,7 @@ func repoPath(typ, org, name string) string {
 // CreateRepo sends POST /api/repos/create. Gating and discussions are not
 // create-time options; callers follow up with UpdateSettings.
 func (c *Client) CreateRepo(ctx context.Context, r Repo) error {
-	if err := checkType(r.Type); err != nil {
+	if err := checkRepo(r.Type, r.Org, r.Name); err != nil {
 		return err
 	}
 	body := map[string]any{
@@ -165,7 +165,7 @@ func (c *Client) CreateRepo(ctx context.Context, r Repo) error {
 
 // DeleteRepo sends DELETE /api/repos/delete with a JSON body. Irreversible.
 func (c *Client) DeleteRepo(ctx context.Context, typ, org, name string) error {
-	if err := checkType(typ); err != nil {
+	if err := checkRepo(typ, org, name); err != nil {
 		return err
 	}
 	body := map[string]any{"name": name, "organization": org, "type": typ}
@@ -175,7 +175,7 @@ func (c *Client) DeleteRepo(ctx context.Context, typ, org, name string) error {
 // UpdateSettings sends PUT /api/{type}s/{org}/{name}/settings with only the
 // fields that are set. An empty update sends nothing.
 func (c *Client) UpdateSettings(ctx context.Context, typ, org, name string, s Settings) error {
-	if err := checkType(typ); err != nil {
+	if err := checkRepo(typ, org, name); err != nil {
 		return err
 	}
 	body := map[string]any{}
@@ -202,7 +202,7 @@ func (c *Client) UpdateSettings(ctx context.Context, typ, org, name string, s Se
 // returns only what we compare. discussionsDisabled is not an expand option
 // and is in no read response: the Hub only lets it be written.
 func (c *Client) GetRepo(ctx context.Context, typ, org, name string) (Repo, error) {
-	if err := checkType(typ); err != nil {
+	if err := checkRepo(typ, org, name); err != nil {
 		return Repo{}, err
 	}
 	q := url.Values{"expand[]": {"private"}}
