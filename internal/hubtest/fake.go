@@ -50,6 +50,7 @@ type Fault struct {
 	Code               string
 	Error              string
 	Body               string // sent verbatim when set, with Header's Content-Type
+	Drop               bool   // close the connection without answering
 }
 
 func New() *Fake {
@@ -137,6 +138,13 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 	for i, x := range f.Faults {
 		if x.Method == r.Method && strings.HasPrefix(r.URL.Path, x.PathPrefix) {
 			f.Faults = append(f.Faults[:i:i], f.Faults[i+1:]...)
+			if x.Drop {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					conn.Close()
+				}
+				return
+			}
 			for k, v := range x.Header {
 				w.Header().Set(k, v)
 			}

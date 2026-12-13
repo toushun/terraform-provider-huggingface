@@ -21,7 +21,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -63,15 +62,17 @@ type Client struct {
 	Token     string
 	UserAgent string
 	HTTP      *http.Client
-	// Retries bounds how many times one call is re-sent after 429, 5xx, or
-	// the create-repo "conflicting operation" 409.
+	// Retries bounds how many times one call is re-sent; see retry.go.
 	Retries int
-	// MaxWait caps one wait between retries.
-	MaxWait time.Duration
+	// BaseWait is the first exponential wait; it doubles up to MaxWait.
+	BaseWait, MaxWait time.Duration
+	// MaxRateLimitWait caps a wait the Hub asks for (RateLimit or
+	// Retry-After). Its rate-limit window is 300 s.
+	MaxRateLimitWait time.Duration
 	// Sleep is swapped out by tests.
 	Sleep func(context.Context, time.Duration) error
-	// Warn receives the Hub's X-HF-Warning messages, the first one per
-	// topic only (as huggingface_hub's _warn_on_warning_headers logs them).
+	// Warn receives what huggingface_hub logs as warnings: the Hub's
+	// X-HF-Warning messages, the first one per topic only, and retries.
 	Warn func(ctx context.Context, msg string)
 
 	warnMu     sync.Mutex
@@ -84,9 +85,12 @@ func New(baseURL, token, userAgent string) *Client {
 		Token:     token,
 		UserAgent: userAgent,
 		HTTP:      &http.Client{Timeout: 60 * time.Second},
-		Retries:   5,
-		MaxWait:   5 * time.Minute, // the Hub's rate-limit window is 300 s
-		Sleep:     sleepCtx,
+		// http_backoff's defaults.
+		Retries:          5,
+		BaseWait:         time.Second,
+		MaxWait:          8 * time.Second,
+		MaxRateLimitWait: 301 * time.Second,
+		Sleep:            sleepCtx,
 	}
 }
 
@@ -301,7 +305,8 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, in, 
 	if len(q) > 0 {
 		u += "?" + q.Encode()
 	}
-	for attempt := 0; ; attempt++ {
+	retry := c.newRetryPolicy()
+	for {
 		req, err := http.NewRequestWithContext(ctx, method, u, bytes.NewReader(payload))
 		if err != nil {
 			return err
@@ -316,62 +321,38 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, in, 
 		if c.UserAgent != "" {
 			req.Header.Set("User-Agent", c.UserAgent)
 		}
-		resp, err := c.HTTP.Do(req)
-		if err != nil {
-			return err
-		}
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		resp.Body.Close()
-		if err != nil {
-			return err
-		}
-		c.warn(ctx, resp.Header.Values("X-HF-Warning"))
-		if resp.StatusCode/100 == 2 {
-			if out == nil || len(body) == 0 {
+		var apiErr *APIError
+		resp, netErr := c.HTTP.Do(req)
+		if netErr == nil {
+			body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+			resp.Body.Close()
+			if err != nil {
+				return err
+			}
+			c.warn(ctx, resp.Header.Values("X-HF-Warning"))
+			if resp.StatusCode/100 == 2 {
+				if out == nil || len(body) == 0 {
+					return nil
+				}
+				if err := json.Unmarshal(body, out); err != nil {
+					return fmt.Errorf("%s %s: decoding response: %w", method, path, err)
+				}
 				return nil
 			}
-			if err := json.Unmarshal(body, out); err != nil {
-				return fmt.Errorf("%s %s: decoding response: %w", method, path, err)
-			}
-			return nil
+			apiErr = newAPIError(req, resp, body)
 		}
-		apiErr := newAPIError(req, resp, body)
-		wait, retry := c.retryAfter(resp, apiErr, attempt)
-		if !retry {
+		wait, again := retry.next(ctx, method, resp, apiErr, netErr)
+		if !again {
+			if netErr != nil {
+				return netErr
+			}
 			return apiErr
+		}
+		if c.Warn != nil {
+			c.Warn(ctx, retry.describe(method, u, apiErr, netErr, wait))
 		}
 		if err := c.Sleep(ctx, wait); err != nil {
 			return err
 		}
 	}
-}
-
-func (c *Client) retryAfter(resp *http.Response, e *APIError, attempt int) (time.Duration, bool) {
-	if attempt >= c.Retries {
-		return 0, false
-	}
-	backoff := time.Duration(1<<attempt) * time.Second
-	var wait time.Duration
-	switch {
-	case e.Status == http.StatusTooManyRequests:
-		wait = backoff
-		if rl := e.RateLimit; rl != nil && rl.Remaining == 0 {
-			wait = time.Duration(rl.ResetSeconds+1) * time.Second
-		} else if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil {
-			wait = time.Duration(s) * time.Second
-		}
-	case e.Status == http.StatusConflict && strings.Contains(e.ServerMessage, conflictingOp):
-		wait = backoff
-	case e.Method != http.MethodPost && (e.Status == http.StatusBadGateway ||
-		e.Status == http.StatusServiceUnavailable || e.Status == http.StatusGatewayTimeout):
-		// Not for POST: a create that failed upstream may still have happened,
-		// and the re-send would then see 409 "already exists".
-		wait = backoff
-	default:
-		return 0, false
-	}
-	if wait > c.MaxWait {
-		wait = c.MaxWait
-	}
-	return wait, true
 }

@@ -3,7 +3,7 @@ package hub_test
 import (
 	"context"
 	"errors"
-	"net/http"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -317,54 +317,174 @@ func TestWhoAmI(t *testing.T) {
 	}
 }
 
+// TestRetries follows http_backoff: which answers are re-sent, how often,
+// and how long each wait is.
 func TestRetries(t *testing.T) {
+	sec := func(n ...int) []time.Duration {
+		var d []time.Duration
+		for _, x := range n {
+			d = append(d, time.Duration(x)*time.Second)
+		}
+		return d
+	}
+	model := hub.Repo{Type: "model", Org: "example-org", Name: "m"}
+	get := func(c *hub.Client) error {
+		_, err := c.GetRepo(context.Background(), "model", "example-org", "m")
+		return err
+	}
+	put := func(c *hub.Client) error {
+		return c.UpdateSettings(context.Background(), "model", "example-org", "m", hub.Settings{Private: ptr(true)})
+	}
+	del := func(c *hub.Client) error { return c.DeleteRepo(context.Background(), "model", "example-org", "m") }
+	create := func(c *hub.Client) error {
+		c.DeleteRepo(context.Background(), "model", "example-org", "m")
+		return c.CreateRepo(context.Background(), model)
+	}
+	for _, tc := range []struct {
+		name   string
+		faults []hubtest.Fault // Method and PathPrefix default to the call's
+		call   func(*hub.Client) error
+		method string
+		fail   int             // status the call must end with; 0 for success
+		slept  []time.Duration // every wait, in order
+	}{
+		{
+			name: "429 with RateLimit r=0 waits t+1",
+			faults: []hubtest.Fault{{Status: 429, Header: map[string]string{
+				"RateLimit": `"api";r=0;t=42`, "RateLimit-Policy": `"fixed window";"api";q=500;w=300`}}},
+			call: get, method: "GET", slept: sec(43),
+		},
+		{
+			name:   "429 with Retry-After waits it+1",
+			faults: []hubtest.Fault{{Status: 429, Header: map[string]string{"Retry-After": "7"}}},
+			call:   get, method: "GET", slept: sec(8),
+		},
+		{
+			name: "429 with RateLimit r>0 is not a rate-limit wait",
+			faults: []hubtest.Fault{{Status: 429, Header: map[string]string{
+				"RateLimit": `"api";r=3;t=42`}}},
+			call: get, method: "GET", slept: sec(1),
+		},
+		{
+			name:   "Hub waits are capped",
+			faults: []hubtest.Fault{{Status: 429, Header: map[string]string{"RateLimit": `"api";r=0;t=100000`}}},
+			call:   get, method: "GET", slept: sec(301),
+		},
+		{
+			name:   "503 with Retry-After",
+			faults: []hubtest.Fault{{Status: 503, Header: map[string]string{"Retry-After": "3"}}},
+			call:   get, method: "GET", slept: sec(4),
+		},
+		{
+			name:   "an HTTP-date Retry-After is ignored",
+			faults: []hubtest.Fault{{Status: 503, Header: map[string]string{"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}}},
+			call:   get, method: "GET", slept: sec(1),
+		},
+		{
+			name:   "exponential backoff 1, 2, 4, 8, 8",
+			faults: []hubtest.Fault{{Status: 500}, {Status: 502}, {Status: 503}, {Status: 504}, {Status: 408}},
+			call:   get, method: "GET", slept: sec(1, 2, 4, 8, 8),
+		},
+		{
+			name:   "at most five retries",
+			faults: []hubtest.Fault{{Status: 500}, {Status: 500}, {Status: 500}, {Status: 500}, {Status: 500}, {Status: 500}},
+			call:   get, method: "GET", fail: 500, slept: sec(1, 2, 4, 8, 8),
+		},
+		{
+			name:   "PUT is retried",
+			faults: []hubtest.Fault{{Status: 408}, {Status: 503}},
+			call:   put, method: "PUT", slept: sec(1, 2),
+		},
+		{
+			name:   "DELETE is retried",
+			faults: []hubtest.Fault{{Status: 504}},
+			call:   del, method: "DELETE", slept: sec(1),
+		},
+		{
+			name:   "4xx is not retried",
+			faults: []hubtest.Fault{{Status: 400}},
+			call:   get, method: "GET", fail: 400,
+		},
+		{
+			name:   "a dropped connection is retried on GET",
+			faults: []hubtest.Fault{{Drop: true}, {Drop: true}},
+			call:   get, method: "GET", slept: sec(1, 2),
+		},
+		{
+			name:   "the create race is retried",
+			faults: []hubtest.Fault{{Status: 409, Error: "Cannot create repo: another conflicting operation is in progress"}},
+			call:   create, method: "POST", slept: sec(1),
+		},
+		{
+			name:   "429 on create is retried",
+			faults: []hubtest.Fault{{Status: 429, Header: map[string]string{"Retry-After": "2"}}},
+			call:   create, method: "POST", slept: sec(3),
+		},
+		{
+			name:   "5xx on create is not retried",
+			faults: []hubtest.Fault{{Status: 503}},
+			call:   create, method: "POST", fail: 503,
+		},
+		{
+			name:   "a dropped connection on create is not retried",
+			faults: []hubtest.Fault{{Drop: true}},
+			call:   create, method: "POST", fail: -1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := hubtest.New()
+			defer f.Close()
+			f.Put("model/example-org/m", hubtest.Repo{Gated: false})
+			c, slept := client(f, f.Token)
+			var warned []string
+			c.Warn = func(_ context.Context, msg string) { warned = append(warned, msg) }
+			for _, x := range tc.faults {
+				x.Method = tc.method
+				if x.PathPrefix == "" {
+					x.PathPrefix = "/api/"
+				}
+				f.AddFault(x)
+			}
+			err := tc.call(c)
+			var e *hub.APIError
+			switch {
+			case tc.fail == 0 && err != nil:
+				t.Fatalf("want success, got %v", err)
+			case tc.fail > 0 && (!errors.As(err, &e) || e.Status != tc.fail):
+				t.Fatalf("want HTTP %d, got %v", tc.fail, err)
+			case tc.fail < 0 && (err == nil || errors.As(err, &e)):
+				t.Fatalf("want a transport error, got %v", err)
+			}
+			if fmt.Sprint(*slept) != fmt.Sprint(tc.slept) {
+				t.Fatalf("slept %v, want %v", *slept, tc.slept)
+			}
+			if len(warned) != len(tc.slept) {
+				t.Fatalf("retry warnings %q", warned)
+			}
+			for i, w := range warned {
+				if want := fmt.Sprintf("[retry %d/5]", i+1); !strings.Contains(w, want) {
+					t.Fatalf("retry warning %q lacks %q", w, want)
+				}
+			}
+		})
+	}
+}
+
+func TestRetryStopsWithContext(t *testing.T) {
 	f := hubtest.New()
 	defer f.Close()
-	c, slept := client(f, f.Token)
-	ctx := context.Background()
-
-	// 429 with RateLimit r=0: wait t+1 seconds, then succeed.
-	f.AddFault(hubtest.Fault{Method: "GET", PathPrefix: "/api/whoami-v2", Status: 429, Error: "rate limited",
-		Header: map[string]string{"RateLimit": `"api";r=0;t=42`}})
-	if _, err := c.WhoAmI(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if len(*slept) != 1 || (*slept)[0] != 43*time.Second {
-		t.Fatalf("slept %v", *slept)
-	}
-
-	// The create-repo race that huggingface_hub also retries.
-	*slept = nil
-	f.AddFault(hubtest.Fault{Method: "POST", PathPrefix: "/api/repos/create", Status: 409,
-		Error: "Cannot create repo: another conflicting operation is in progress"})
-	if err := c.CreateRepo(ctx, hub.Repo{Type: "model", Org: "example-org", Name: "m"}); err != nil {
-		t.Fatal(err)
-	}
-	if len(*slept) != 1 || f.CallsTo("POST", "/api/repos/create") != 2 {
-		t.Fatalf("slept %v, calls %d", *slept, f.CallsTo("POST", "/api/repos/create"))
-	}
-
-	// 503 on POST create is not retried (the create may have happened).
-	f.AddFault(hubtest.Fault{Method: "POST", PathPrefix: "/api/repos/create", Status: 503, Error: "unavailable"})
-	if err := c.CreateRepo(ctx, hub.Repo{Type: "model", Org: "example-org", Name: "m2"}); err == nil {
-		t.Fatal("503 on create must fail")
-	}
-	// ...but 503 on an idempotent PUT is.
-	f.AddFault(hubtest.Fault{Method: "PUT", PathPrefix: "/api/models/example-org/m/settings", Status: 503, Error: "unavailable"})
-	if err := c.UpdateSettings(ctx, "model", "example-org", "m", hub.Settings{Private: ptr(true)}); err != nil {
-		t.Fatal(err)
-	}
-
-	// Retries are bounded.
-	c.Retries = 2
-	for i := 0; i < 3; i++ {
-		f.AddFault(hubtest.Fault{Method: "GET", PathPrefix: "/api/whoami-v2", Status: 429, Error: "rate limited",
-			Header: map[string]string{"Retry-After": "7"}})
-	}
-	_, err := c.WhoAmI(ctx)
-	var e *hub.APIError
-	if !errors.As(err, &e) || e.Status != http.StatusTooManyRequests {
-		t.Fatalf("want 429 after exhausting retries, got %v", err)
+	c := hub.New(f.URL, f.Token, "test")
+	c.BaseWait = time.Hour
+	ctx, cancel := context.WithCancel(context.Background())
+	f.AddFault(hubtest.Fault{Method: "GET", PathPrefix: "/api/whoami-v2", Status: 503})
+	go func() {
+		for f.CallsTo("GET", "/api/whoami-v2") == 0 {
+			time.Sleep(time.Millisecond)
+		}
+		cancel()
+	}()
+	if _, err := c.WhoAmI(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("want context.Canceled, got %v", err)
 	}
 }
 
