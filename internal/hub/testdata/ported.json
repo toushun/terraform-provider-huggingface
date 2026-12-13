@@ -1,0 +1,32 @@
+{
+  "comment": "Request-body fields of the huggingface_hub calls this client ports. ported: sent by this client. not_ported: sent by the library, deliberately not by this client, with the reason. extra: sent by this client, not by the library, with the source. ported_test.go fails when hf_api.py's fields differ from ported + not_ported, or the client's from ported + extra.",
+  "create_repo": {
+    "endpoint": "POST /api/repos/create",
+    "ported": ["name", "organization", "type", "visibility", "sdk"],
+    "not_ported": {
+      "template": "Space templates seed files; this provider manages settings, not content.",
+      "hardware": "Space runtime settings (paid hardware) are out of scope.",
+      "sleepTimeSeconds": "Space runtime settings are out of scope.",
+      "secrets": "Space secrets are out of scope (they would sit in the Terraform state).",
+      "variables": "Space variables are out of scope.",
+      "volumes": "Space volumes are out of scope.",
+      "resourceGroupId": "Enterprise resource groups are out of scope.",
+      "region": "Storage region needs a Team plan or above; not ported yet."
+    }
+  },
+  "delete_repo": {
+    "endpoint": "DELETE /api/repos/delete",
+    "ported": ["name", "organization", "type"]
+  },
+  "update_repo_settings": {
+    "endpoint": "PUT /api/{type}s/{namespace}/{repo}/settings",
+    "ported": ["gated", "visibility"],
+    "extra": {
+      "discussionsDisabled": "Not sent by huggingface_hub; listed for this endpoint in the Hub's OpenAPI spec (https://huggingface.co/.well-known/openapi.json). The Hub accepts it but never returns it."
+    }
+  },
+  "move_repo": {
+    "endpoint": "POST /api/repos/move",
+    "ported": ["fromRepo", "toRepo", "type"]
+  }
+}

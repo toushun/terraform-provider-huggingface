@@ -68,10 +68,10 @@ func TestClientRejectsBadIDs(t *testing.T) {
 	if err := c.DeleteRepo(ctx, "model", "example-org/x", "y"); err == nil {
 		t.Error("DeleteRepo accepted a namespace with '/'")
 	}
-	if err := c.UpdateSettings(ctx, "model", "example-org", "x--y", hub.Settings{Private: ptr(true)}); err == nil {
+	if err := c.UpdateSettings(ctx, "model", "example-org", "x--y", hub.Settings{Visibility: ptr("private")}); err == nil {
 		t.Error("UpdateSettings accepted '--'")
 	}
-	if err := c.CreateRepo(ctx, hub.Repo{Type: "model", Org: "-x", Name: "y"}); err == nil {
+	if err := c.CreateRepo(ctx, hub.Repo{Type: "model", Org: "-x", Name: "y", Visibility: "public"}); err == nil {
 		t.Error("CreateRepo accepted a bad namespace")
 	}
 	if len(f.Calls) != 0 {

@@ -7,7 +7,16 @@
 //	POST   /api/repos/move                        {"fromRepo","toRepo","type"}
 //	DELETE /api/repos/delete                      {"name","organization","type"}
 //	PUT    /api/{type}s/{namespace}/{repo}/settings {"visibility","gated","discussionsDisabled"}
-//	GET    /api/{type}s/{namespace}/{repo}?expand[]=private&expand[]=gated
+//	GET    /api/{models,datasets}/{namespace}/{repo}?expand[]=private&expand[]=gated
+//	GET    /api/spaces/{namespace}/{repo}?expand[]=visibility&expand[]=sdk
+//
+// The request bodies carry the fields huggingface_hub's create_repo,
+// delete_repo, update_repo_settings and move_repo send, except
+// discussionsDisabled, which the library does not send but the Hub's
+// OpenAPI spec lists for the settings call. testdata/huggingface_hub holds
+// the library source they were ported from; ported_test.go fails when it
+// and this client disagree.
+//
 //	GET    /api/whoami-v2
 //
 // Auth is "Authorization: Bearer <token>". Errors are read as huggingface_hub
@@ -23,6 +32,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -30,17 +40,19 @@ import (
 
 // Repo is the slice of a Hub repo that the provider manages.
 type Repo struct {
-	Type     string // model, dataset, space
-	Org      string
-	Name     string
-	Private  bool
-	Gated    string // off, auto, manual (the API says false, "auto", "manual")
-	SpaceSDK string // spaces only
+	Type string // model, dataset, space
+	Org  string
+	Name string
+	// Visibility is public or private; spaces can also be protected
+	// (the app is public, the files are not).
+	Visibility string
+	Gated      string // off, auto, manual (the API says false, "auto", "manual")
+	SpaceSDK   string // spaces only
 }
 
 // Settings is a partial update; nil fields are left alone.
 type Settings struct {
-	Private             *bool
+	Visibility          *string // public, private, protected (spaces only)
 	Gated               *string // off, auto, manual
 	DiscussionsDisabled *bool
 }
@@ -133,10 +145,16 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-var repoTypes = map[string]bool{"model": true, "dataset": true, "space": true}
+// The values huggingface_hub accepts (constants.py REPO_TYPES without
+// kernels, SPACES_SDK_TYPES, hf_api.py RepoVisibility_T).
+var (
+	RepoTypes    = []string{"model", "dataset", "space"}
+	SpaceSDKs    = []string{"gradio", "streamlit", "docker", "static"}
+	Visibilities = []string{"public", "private", "protected"}
+)
 
 func checkType(t string) error {
-	if !repoTypes[t] {
+	if !slices.Contains(RepoTypes, t) {
 		return fmt.Errorf("repo type %q: want model, dataset or space", t)
 	}
 	return nil
@@ -153,13 +171,19 @@ func (c *Client) CreateRepo(ctx context.Context, r Repo) error {
 	if err := checkRepo(r.Type, r.Org, r.Name); err != nil {
 		return err
 	}
+	if err := checkVisibility(r.Type, r.Visibility); err != nil {
+		return err
+	}
 	body := map[string]any{
 		"name":         r.Name,
 		"organization": r.Org,
 		"type":         r.Type,
-		"visibility":   visibility(r.Private),
+		"visibility":   r.Visibility,
 	}
 	if r.Type == "space" {
+		if !slices.Contains(SpaceSDKs, r.SpaceSDK) {
+			return fmt.Errorf("Invalid space_sdk %q. Please choose one of %q.", r.SpaceSDK, SpaceSDKs)
+		}
 		body["sdk"] = r.SpaceSDK
 	}
 	return c.do(ctx, http.MethodPost, "/api/repos/create", nil, body, nil)
@@ -200,8 +224,11 @@ func (c *Client) UpdateSettings(ctx context.Context, typ, org, name string, s Se
 		return err
 	}
 	body := map[string]any{}
-	if s.Private != nil {
-		body["visibility"] = visibility(*s.Private)
+	if s.Visibility != nil {
+		if err := checkVisibility(typ, *s.Visibility); err != nil {
+			return err
+		}
+		body["visibility"] = *s.Visibility
 	}
 	if s.Gated != nil {
 		g, err := gatedToAPI(*s.Gated)
@@ -226,17 +253,18 @@ func (c *Client) GetRepo(ctx context.Context, typ, org, name string) (Repo, erro
 	if err := checkRepo(typ, org, name); err != nil {
 		return Repo{}, err
 	}
-	q := url.Values{"expand[]": {"private"}}
+	// Only spaces have a "visibility" expand option (they can be protected);
+	// only models and datasets have "gated".
+	q := url.Values{"expand[]": {"private", "gated"}}
 	if typ == "space" {
-		q.Add("expand[]", "sdk") // spaces have no "gated" expand option
-	} else {
-		q.Add("expand[]", "gated")
+		q = url.Values{"expand[]": {"visibility", "sdk"}}
 	}
 	var out struct {
-		ID      string          `json:"id"`
-		Private bool            `json:"private"`
-		Gated   json.RawMessage `json:"gated"`
-		SDK     string          `json:"sdk"`
+		ID         string          `json:"id"`
+		Private    bool            `json:"private"`
+		Visibility string          `json:"visibility"`
+		Gated      json.RawMessage `json:"gated"`
+		SDK        string          `json:"sdk"`
 	}
 	if err := c.do(ctx, http.MethodGet, repoPath(typ, org, name), q, nil, &out); err != nil {
 		return Repo{}, err
@@ -254,7 +282,14 @@ func (c *Client) GetRepo(ctx context.Context, typ, org, name string) (Repo, erro
 	if !ok {
 		gotOrg, gotName = org, name
 	}
-	return Repo{Type: typ, Org: gotOrg, Name: gotName, Private: out.Private, Gated: gated, SpaceSDK: out.SDK}, nil
+	vis := out.Visibility
+	if typ != "space" {
+		vis = "public"
+		if out.Private {
+			vis = "private"
+		}
+	}
+	return Repo{Type: typ, Org: gotOrg, Name: gotName, Visibility: vis, Gated: gated, SpaceSDK: out.SDK}, nil
 }
 
 // WhoAmI sends GET /api/whoami-v2. The Hub rate-limits this endpoint hard.
@@ -285,11 +320,15 @@ func (c *Client) WhoAmI(ctx context.Context) (WhoAmI, error) {
 	return w, nil
 }
 
-func visibility(private bool) string {
-	if private {
-		return "private"
+// checkVisibility is _resolve_repo_visibility's check.
+func checkVisibility(typ, v string) error {
+	switch {
+	case v == "protected" && typ != "space":
+		return fmt.Errorf("Only Spaces can be 'protected'. Please set visibility to 'public' or 'private'.")
+	case !slices.Contains(Visibilities, v):
+		return fmt.Errorf("visibility %q: want public, private or protected", v)
 	}
-	return "public"
+	return nil
 }
 
 func gatedToAPI(g string) (any, error) {

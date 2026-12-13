@@ -5,6 +5,7 @@ package provider
 // No request leaves the machine; the token is a dummy the fake expects.
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
 	"testing"
@@ -28,7 +29,8 @@ func providerBlock(f *hubtest.Fake) string {
 
 type repoCfg struct {
 	Type, Org, Name, Gated, SDK string
-	Private, Discussions        bool
+	Visibility                  string
+	Discussions                 bool
 	Protect                     *bool
 }
 
@@ -46,10 +48,10 @@ resource "huggingface_repo" "r" {
   type                 = %q
   organization         = %q
   name                 = %q
-  private              = %t
+  visibility           = %q
   gated                = %q
   discussions_disabled = %t
-`, typ, org, c.Name, c.Private, c.Gated, c.Discussions)
+`, typ, org, c.Name, cmp.Or(c.Visibility, "public"), c.Gated, c.Discussions)
 	if c.SDK != "" {
 		s += fmt.Sprintf("  space_sdk = %q\n", c.SDK)
 	}
@@ -67,6 +69,8 @@ func fakeHas(f *hubtest.Fake, key string, want hubtest.Repo) resource.TestCheckF
 		if !ok {
 			return fmt.Errorf("%s missing from the fake hub", key)
 		}
+		// "" means public, as the Hub defaults it.
+		got.Visibility, want.Visibility = cmp.Or(got.Visibility, "public"), cmp.Or(want.Visibility, "public")
 		if got != want {
 			return fmt.Errorf("%s: fake hub has %+v, want %+v", key, got, want)
 		}
@@ -92,16 +96,16 @@ func TestRepoLifecycle(t *testing.T) {
 		CheckDestroy:             fakeLacks(f, key),
 		Steps: []resource.TestStep{
 			{
-				Config: repoCfg{Name: "seeds", Private: true, Gated: "manual", Discussions: true, Protect: off}.hcl(f),
+				Config: repoCfg{Name: "seeds", Visibility: "private", Gated: "manual", Discussions: true, Protect: off}.hcl(f),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("huggingface_repo.r", "id", key),
 					resource.TestCheckResourceAttr("huggingface_repo.r", "gated", "manual"),
-					fakeHas(f, key, hubtest.Repo{Private: true, Gated: "manual", DiscussionsDisabled: true}),
+					fakeHas(f, key, hubtest.Repo{Visibility: "private", Gated: "manual", DiscussionsDisabled: true}),
 				),
 			},
 			{
-				Config: repoCfg{Name: "seeds", Private: false, Gated: "off", Discussions: false, Protect: off}.hcl(f),
-				Check:  fakeHas(f, key, hubtest.Repo{Private: false, Gated: false, DiscussionsDisabled: false}),
+				Config: repoCfg{Name: "seeds", Visibility: "public", Gated: "off", Discussions: false, Protect: off}.hcl(f),
+				Check:  fakeHas(f, key, hubtest.Repo{Visibility: "public", Gated: false, DiscussionsDisabled: false}),
 			},
 			{
 				ResourceName:      "huggingface_repo.r",
@@ -119,8 +123,8 @@ func TestDriftIsCorrected(t *testing.T) {
 	f := hubtest.New()
 	defer f.Close()
 	key := "model/example-org/m"
-	cfg := repoCfg{Type: "model", Name: "m", Private: true, Gated: "auto", Protect: off}.hcl(f)
-	want := hubtest.Repo{Private: true, Gated: "auto"}
+	cfg := repoCfg{Type: "model", Name: "m", Visibility: "private", Gated: "auto", Protect: off}.hcl(f)
+	want := hubtest.Repo{Visibility: "private", Gated: "auto"}
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: factories,
 		CheckDestroy:             fakeLacks(f, key),
@@ -128,7 +132,7 @@ func TestDriftIsCorrected(t *testing.T) {
 			{Config: cfg, Check: fakeHas(f, key, want)},
 			{
 				// Someone flips settings in the web UI.
-				PreConfig: func() { f.Put(key, hubtest.Repo{Private: false, Gated: false}) },
+				PreConfig: func() { f.Put(key, hubtest.Repo{Visibility: "public", Gated: false}) },
 				Config:    cfg,
 				Check:     fakeHas(f, key, want),
 			},
@@ -208,9 +212,15 @@ func TestSpace(t *testing.T) {
 			{Config: repoCfg{Type: "space", Name: "demo", Gated: "off"}.hcl(f), ExpectError: regexp.MustCompile(`A space needs space_sdk`)},
 			{Config: repoCfg{Type: "space", Name: "demo", Gated: "auto", SDK: "static"}.hcl(f), ExpectError: regexp.MustCompile(`Spaces cannot be gated`)},
 			{Config: repoCfg{Name: "demo", Gated: "off", SDK: "static"}.hcl(f), ExpectError: regexp.MustCompile(`space_sdk only for spaces`)},
+			{Config: repoCfg{Name: "demo", Gated: "off", Visibility: "protected"}.hcl(f), ExpectError: regexp.MustCompile(`Only Spaces can be 'protected'`)},
 			{
 				Config: repoCfg{Type: "space", Name: "demo", Gated: "off", SDK: "static", Discussions: true, Protect: off}.hcl(f),
 				Check:  fakeHas(f, key, hubtest.Repo{Gated: false, DiscussionsDisabled: true, SDK: "static"}),
+			},
+			{
+				// Spaces can be protected; the visibility expand reads it back.
+				Config: repoCfg{Type: "space", Name: "demo", Gated: "off", SDK: "static", Visibility: "protected", Discussions: true, Protect: off}.hcl(f),
+				Check:  fakeHas(f, key, hubtest.Repo{Visibility: "protected", Gated: false, DiscussionsDisabled: true, SDK: "static"}),
 			},
 			{ResourceName: "huggingface_repo.r", ImportState: true, ImportStateId: key, ImportStateVerify: true,
 				ImportStateVerifyIgnore: []string{"discussions_disabled", "deletion_protection"}},

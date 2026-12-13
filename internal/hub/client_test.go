@@ -27,29 +27,29 @@ func TestRepoLifecycle(t *testing.T) {
 	c, _ := client(f, f.Token)
 	ctx := context.Background()
 
-	if err := c.CreateRepo(ctx, hub.Repo{Type: "dataset", Org: "example-org", Name: "seeds", Private: true}); err != nil {
+	if err := c.CreateRepo(ctx, hub.Repo{Type: "dataset", Org: "example-org", Name: "seeds", Visibility: "private"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.CreateRepo(ctx, hub.Repo{Type: "dataset", Org: "example-org", Name: "seeds"}); !hub.IsConflict(err) {
+	if err := c.CreateRepo(ctx, hub.Repo{Type: "dataset", Org: "example-org", Name: "seeds", Visibility: "public"}); !hub.IsConflict(err) {
 		t.Fatalf("second create: want 409, got %v", err)
 	}
 	r, err := c.GetRepo(ctx, "dataset", "example-org", "seeds")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (hub.Repo{Type: "dataset", Org: "example-org", Name: "seeds", Private: true, Gated: "off"}); r != want {
+	if want := (hub.Repo{Type: "dataset", Org: "example-org", Name: "seeds", Visibility: "private", Gated: "off"}); r != want {
 		t.Fatalf("got %+v want %+v", r, want)
 	}
 	if err := c.UpdateSettings(ctx, "dataset", "example-org", "seeds",
-		hub.Settings{Private: ptr(false), Gated: ptr("manual"), DiscussionsDisabled: ptr(true)}); err != nil {
+		hub.Settings{Visibility: ptr("public"), Gated: ptr("manual"), DiscussionsDisabled: ptr(true)}); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := f.Get("dataset/example-org/seeds")
-	if got.Private || got.Gated != "manual" || !got.DiscussionsDisabled {
+	if got.Visibility != "public" || got.Gated != "manual" || !got.DiscussionsDisabled {
 		t.Fatalf("fake state after update: %+v", got)
 	}
 	r, _ = c.GetRepo(ctx, "dataset", "example-org", "seeds")
-	if r.Gated != "manual" || r.Private {
+	if r.Gated != "manual" || r.Visibility != "public" {
 		t.Fatalf("read after update: %+v", r)
 	}
 	if err := c.UpdateSettings(ctx, "dataset", "example-org", "seeds", hub.Settings{Gated: ptr("off")}); err != nil {
@@ -74,7 +74,7 @@ func TestRequestShapes(t *testing.T) {
 	defer f.Close()
 	c, _ := client(f, f.Token)
 	ctx := context.Background()
-	if err := c.CreateRepo(ctx, hub.Repo{Type: "space", Org: "example-org", Name: "demo", SpaceSDK: "static"}); err != nil {
+	if err := c.CreateRepo(ctx, hub.Repo{Type: "space", Org: "example-org", Name: "demo", SpaceSDK: "static", Visibility: "public"}); err != nil {
 		t.Fatal(err)
 	}
 	c.UpdateSettings(ctx, "space", "example-org", "demo", hub.Settings{DiscussionsDisabled: ptr(true)})
@@ -139,11 +139,11 @@ func TestAuthErrors(t *testing.T) {
 	if _, err := anon.WhoAmI(ctx); hub.IsNotFound(err) || err == nil {
 		t.Fatalf("anonymous whoami: %v", err)
 	}
-	if err := anon.CreateRepo(ctx, hub.Repo{Type: "dataset", Org: "example-org", Name: "x"}); !errors.As(err, &e) || e.Status != 401 || hub.IsNotFound(err) {
+	if err := anon.CreateRepo(ctx, hub.Repo{Type: "dataset", Org: "example-org", Name: "x", Visibility: "public"}); !errors.As(err, &e) || e.Status != 401 || hub.IsNotFound(err) {
 		t.Fatalf("anon create: %v", err)
 	}
 	good, _ := client(f, f.Token)
-	if err := good.CreateRepo(ctx, hub.Repo{Type: "dataset", Org: "someone-else", Name: "x"}); !hub.IsForbidden(err) ||
+	if err := good.CreateRepo(ctx, hub.Repo{Type: "dataset", Org: "someone-else", Name: "x", Visibility: "public"}); !hub.IsForbidden(err) ||
 		!strings.Contains(err.Error(), "Make sure the token has the correct permissions") {
 		t.Fatalf("foreign org create: %v", err)
 	}
@@ -278,13 +278,13 @@ func TestConflicts(t *testing.T) {
 	ctx := context.Background()
 	f.AddFault(hubtest.Fault{Method: "POST", PathPrefix: "/api/repos/create", Status: 409,
 		Error: "Cannot create repo: another conflicting operation is in progress"})
-	if err := c.CreateRepo(ctx, hub.Repo{Type: "model", Org: "example-org", Name: "m"}); err == nil || hub.IsConflict(err) {
+	if err := c.CreateRepo(ctx, hub.Repo{Type: "model", Org: "example-org", Name: "m", Visibility: "public"}); err == nil || hub.IsConflict(err) {
 		t.Fatalf("the create race is not a name clash: %v", err)
 	}
-	if err := c.CreateRepo(ctx, hub.Repo{Type: "model", Org: "example-org", Name: "m"}); err != nil {
+	if err := c.CreateRepo(ctx, hub.Repo{Type: "model", Org: "example-org", Name: "m", Visibility: "public"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.CreateRepo(ctx, hub.Repo{Type: "model", Org: "example-org", Name: "m"}); !hub.IsConflict(err) {
+	if err := c.CreateRepo(ctx, hub.Repo{Type: "model", Org: "example-org", Name: "m", Visibility: "public"}); !hub.IsConflict(err) {
 		t.Fatalf("want a name clash, got %v", err)
 	}
 }
@@ -327,13 +327,13 @@ func TestRetries(t *testing.T) {
 		}
 		return d
 	}
-	model := hub.Repo{Type: "model", Org: "example-org", Name: "m"}
+	model := hub.Repo{Type: "model", Org: "example-org", Name: "m", Visibility: "public"}
 	get := func(c *hub.Client) error {
 		_, err := c.GetRepo(context.Background(), "model", "example-org", "m")
 		return err
 	}
 	put := func(c *hub.Client) error {
-		return c.UpdateSettings(context.Background(), "model", "example-org", "m", hub.Settings{Private: ptr(true)})
+		return c.UpdateSettings(context.Background(), "model", "example-org", "m", hub.Settings{Visibility: ptr("private")})
 	}
 	del := func(c *hub.Client) error { return c.DeleteRepo(context.Background(), "model", "example-org", "m") }
 	create := func(c *hub.Client) error {
@@ -491,11 +491,24 @@ func TestRetryStopsWithContext(t *testing.T) {
 func TestBadInput(t *testing.T) {
 	c := hub.New("http://127.0.0.1:1", "x", "test")
 	ctx := context.Background()
-	if err := c.CreateRepo(ctx, hub.Repo{Type: "bucket", Org: "o", Name: "n"}); err == nil {
+	if err := c.CreateRepo(ctx, hub.Repo{Type: "bucket", Org: "o", Name: "n", Visibility: "public"}); err == nil {
 		t.Fatal("bad type accepted")
 	}
 	if err := c.UpdateSettings(ctx, "dataset", "o", "n", hub.Settings{Gated: ptr("maybe")}); err == nil {
 		t.Fatal("bad gated accepted")
+	}
+	if err := c.CreateRepo(ctx, hub.Repo{Type: "space", Org: "o", Name: "n", Visibility: "public"}); err == nil {
+		t.Fatal("space without an sdk accepted")
+	}
+	if err := c.CreateRepo(ctx, hub.Repo{Type: "space", Org: "o", Name: "n", Visibility: "public", SpaceSDK: "flask"}); err == nil {
+		t.Fatal("bad sdk accepted")
+	}
+	if err := c.CreateRepo(ctx, hub.Repo{Type: "model", Org: "o", Name: "n"}); err == nil {
+		t.Fatal("empty visibility accepted")
+	}
+	if err := c.UpdateSettings(ctx, "model", "o", "n", hub.Settings{Visibility: ptr("protected")}); err == nil ||
+		err.Error() != "Only Spaces can be 'protected'. Please set visibility to 'public' or 'private'." {
+		t.Fatalf("protected model: %v", err)
 	}
 }
 
@@ -504,7 +517,7 @@ func TestMoveRepo(t *testing.T) {
 	defer f.Close()
 	c, _ := client(f, f.Token)
 	ctx := context.Background()
-	if err := c.CreateRepo(ctx, hub.Repo{Type: "space", Org: "example-org", Name: "a", SpaceSDK: "static"}); err != nil {
+	if err := c.CreateRepo(ctx, hub.Repo{Type: "space", Org: "example-org", Name: "a", SpaceSDK: "static", Visibility: "public"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.MoveRepo(ctx, "space", "example-org", "a", "other-org", "b"); err != nil {

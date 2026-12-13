@@ -33,7 +33,7 @@ type repoModel struct {
 	Type                types.String `tfsdk:"type"`
 	Organization        types.String `tfsdk:"organization"`
 	Name                types.String `tfsdk:"name"`
-	Private             types.Bool   `tfsdk:"private"`
+	Visibility          types.String `tfsdk:"visibility"`
 	Gated               types.String `tfsdk:"gated"`
 	DiscussionsDisabled types.Bool   `tfsdk:"discussions_disabled"`
 	SpaceSDK            types.String `tfsdk:"space_sdk"`
@@ -60,7 +60,7 @@ func (r *repoResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			},
 			"type": schema.StringAttribute{
 				Required: true, PlanModifiers: replace,
-				Validators:  []validator.String{stringvalidator.OneOf("model", "dataset", "space")},
+				Validators:  []validator.String{stringvalidator.OneOf(hub.RepoTypes...)},
 				Description: "model, dataset or space. The Hub cannot change a repo's type: changing it replaces the repo.",
 			},
 			"organization": schema.StringAttribute{
@@ -75,7 +75,12 @@ func (r *repoResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				Description: "Repo name. Changing it renames the repo in place (POST /api/repos/move); " +
 					"the Hub redirects the old name until it is used again.",
 			},
-			"private": schema.BoolAttribute{Required: true},
+			"visibility": schema.StringAttribute{
+				Required:   true,
+				Validators: []validator.String{stringvalidator.OneOf(hub.Visibilities...)},
+				Description: "public, private, or (spaces only) protected: the app is public, the files are not. " +
+					"Sent as huggingface_hub's create_repo and update_repo_settings send it.",
+			},
 			"gated": schema.StringAttribute{
 				Required:    true,
 				Validators:  []validator.String{stringvalidator.OneOf("off", "auto", "manual")},
@@ -88,7 +93,7 @@ func (r *repoResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			},
 			"space_sdk": schema.StringAttribute{
 				Optional: true, PlanModifiers: replace,
-				Validators:  []validator.String{stringvalidator.OneOf("gradio", "streamlit", "docker", "static")},
+				Validators:  []validator.String{stringvalidator.OneOf(hub.SpaceSDKs...)},
 				Description: "Spaces only, and required for them. Changing it replaces the space.",
 			},
 			"deletion_protection": schema.BoolAttribute{
@@ -113,6 +118,11 @@ func (r *repoResource) ValidateConfig(ctx context.Context, req resource.Validate
 	case !isSpace && !m.SpaceSDK.IsNull():
 		resp.Diagnostics.AddAttributeError(path.Root("space_sdk"), "space_sdk only for spaces", "Remove space_sdk.")
 	}
+	if !isSpace && m.Visibility.ValueString() == "protected" {
+		// _resolve_repo_visibility's message.
+		resp.Diagnostics.AddAttributeError(path.Root("visibility"), "Only spaces can be protected",
+			"Only Spaces can be 'protected'. Please set visibility to 'public' or 'private'.")
+	}
 	if isSpace && !m.Gated.IsUnknown() && m.Gated.ValueString() != "off" {
 		resp.Diagnostics.AddAttributeError(path.Root("gated"), "Spaces cannot be gated", `Set gated = "off".`)
 	}
@@ -132,7 +142,7 @@ func (r *repoResource) Create(ctx context.Context, req resource.CreateRequest, r
 	}
 	typ, org, name := plan.Type.ValueString(), plan.Organization.ValueString(), plan.Name.ValueString()
 	err := r.c.CreateRepo(ctx, hub.Repo{Type: typ, Org: org, Name: name,
-		Private: plan.Private.ValueBool(), SpaceSDK: plan.SpaceSDK.ValueString()})
+		Visibility: plan.Visibility.ValueString(), SpaceSDK: plan.SpaceSDK.ValueString()})
 	if hub.IsConflict(err) {
 		resp.Diagnostics.AddError("Repo already exists",
 			fmt.Sprintf("%s already exists on the Hub. Adopt it with: terraform import <address> %s", plan.id(), plan.id()))
@@ -183,7 +193,7 @@ func (r *repoResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 		st.Name = types.StringValue(got.Name)
 	}
 	st.ID = types.StringValue(st.id())
-	st.Private = types.BoolValue(got.Private)
+	st.Visibility = types.StringValue(got.Visibility)
 	st.Gated = types.StringValue(got.Gated)
 	if got.Type == "space" {
 		st.SpaceSDK = types.StringValue(got.SpaceSDK)
@@ -219,8 +229,8 @@ func (r *repoResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		resp.Diagnostics.Append(resp.State.Set(ctx, st)...)
 	}
 	var s hub.Settings
-	if !plan.Private.Equal(st.Private) {
-		s.Private = plan.Private.ValueBoolPointer()
+	if !plan.Visibility.Equal(st.Visibility) {
+		s.Visibility = plan.Visibility.ValueStringPointer()
 	}
 	if !plan.Gated.Equal(st.Gated) {
 		s.Gated = plan.Gated.ValueStringPointer()

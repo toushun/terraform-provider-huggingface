@@ -4,6 +4,7 @@
 package hubtest
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -13,8 +14,8 @@ import (
 )
 
 type Repo struct {
-	Private             bool
-	Gated               any // false, "auto", "manual"
+	Visibility          string // public, private, protected; "" reads as public
+	Gated               any    // false, "auto", "manual"
 	DiscussionsDisabled bool
 	SDK                 string
 }
@@ -226,7 +227,11 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(map[string]string{"error": "You already created this " + typ + " repo", "url": url})
 			return
 		}
-		f.Repos[key] = &Repo{Private: body["visibility"] == "private", Gated: false, SDK: sdk}
+		vis, _ := body["visibility"].(string)
+		if body["private"] == true {
+			vis = "private"
+		}
+		f.Repos[key] = &Repo{Visibility: vis, Gated: false, SDK: sdk}
 		delete(f.Moved, key) // a new repo takes the name back from a redirect
 		ok(w, map[string]any{"url": url, "name": org + "/" + name, "id": "0123456789abcdef01234567"})
 
@@ -308,7 +313,7 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, u.RequestURI(), http.StatusTemporaryRedirect)
 			return
 		}
-		if !exists || (repo.Private && !authed) {
+		if !exists || (repo.Visibility == "private" && !authed) {
 			if !authed {
 				// What the real Hub answers anonymous callers for a missing repo.
 				fail(w, 401, "", "Invalid username or password.")
@@ -323,7 +328,13 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			for _, e := range r.URL.Query()["expand[]"] {
 				switch e {
 				case "private":
-					out["private"] = repo.Private
+					out["private"] = repo.Visibility == "private" || repo.Visibility == "protected"
+				case "visibility":
+					if typ != "space" {
+						fail(w, 400, "", "Invalid option at expand[]")
+						return
+					}
+					out["visibility"] = cmp.Or(repo.Visibility, "public")
 				case "gated":
 					if typ == "space" {
 						fail(w, 400, "", "Invalid option at expand[]")
@@ -352,7 +363,13 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 				case "visibility":
 					switch v {
 					case "private", "public":
-						repo.Private = v == "private"
+						repo.Visibility = v.(string)
+					case "protected":
+						if typ != "space" {
+							fail(w, 400, "", "`protected` is only supported for Spaces")
+							return
+						}
+						repo.Visibility = "protected"
 					default:
 						fail(w, 400, "", fmt.Sprintf("invalid visibility %v", v))
 						return
@@ -363,7 +380,10 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 						fail(w, 400, "", "invalid private")
 						return
 					}
-					repo.Private = b
+					repo.Visibility = "public"
+					if b {
+						repo.Visibility = "private"
+					}
 				case "gated":
 					if v != false && v != "auto" && v != "manual" {
 						fail(w, 400, "", fmt.Sprintf("invalid gated %v", v))
@@ -382,7 +402,7 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-			ok(w, map[string]any{"private": repo.Private, "gated": repo.Gated, "discussionsDisabled": repo.DiscussionsDisabled})
+			ok(w, map[string]any{"visibility": cmp.Or(repo.Visibility, "public"), "gated": repo.Gated, "discussionsDisabled": repo.DiscussionsDisabled})
 		default:
 			fail(w, 404, "", "Not found")
 		}

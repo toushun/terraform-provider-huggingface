@@ -1,0 +1,4 @@
+huggingface_hub 2.7.0 (Apache-2.0), unmodified files from
+https://files.pythonhosted.org/packages/e7/1d/f38f1969e053cca5392d8dd6582f945df1d8a11ea32e9364a337c0c859aa/huggingface_hub-2.7.0-py3-none-any.whl
+sha256 25ba03433b07d6283d9e2e44dec70dc81995018c2800d72653dcb2ec2a2f8ad6
+Refreshed by scripts/update-huggingface-hub-source.sh.
