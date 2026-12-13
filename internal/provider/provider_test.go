@@ -1,0 +1,257 @@
+package provider
+
+// End-to-end tests: the real terraform CLI drives this provider in-process
+// (terraform-plugin-testing), and the provider talks to the hubtest fake.
+// No request leaves the machine; the token is a dummy the fake expects.
+
+import (
+	"fmt"
+	"regexp"
+	"testing"
+
+	"github.com/hashicorp/terraform-plugin-framework/providerserver"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
+
+	"github.com/toushun/terraform-provider-huggingface/internal/hubtest"
+)
+
+var factories = map[string]func() (tfprotov6.ProviderServer, error){
+	"huggingface": providerserver.NewProtocol6WithError(New("test")()),
+}
+
+func providerBlock(f *hubtest.Fake) string {
+	return fmt.Sprintf("provider \"huggingface\" {\n  endpoint = %q\n  token = %q\n}\n", f.URL, f.Token)
+}
+
+type repoCfg struct {
+	Type, Name, Gated, SDK string
+	Private, Discussions   bool
+	Protect                *bool
+}
+
+func (c repoCfg) hcl(f *hubtest.Fake) string {
+	typ := c.Type
+	if typ == "" {
+		typ = "dataset"
+	}
+	s := providerBlock(f) + fmt.Sprintf(`
+resource "huggingface_repo" "r" {
+  type                 = %q
+  organization         = "example-org"
+  name                 = %q
+  private              = %t
+  gated                = %q
+  discussions_disabled = %t
+`, typ, c.Name, c.Private, c.Gated, c.Discussions)
+	if c.SDK != "" {
+		s += fmt.Sprintf("  space_sdk = %q\n", c.SDK)
+	}
+	if c.Protect != nil {
+		s += fmt.Sprintf("  deletion_protection = %t\n", *c.Protect)
+	}
+	return s + "}\n"
+}
+
+var off = func() *bool { b := false; return &b }()
+
+func fakeHas(f *hubtest.Fake, key string, want hubtest.Repo) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		got, ok := f.Get(key)
+		if !ok {
+			return fmt.Errorf("%s missing from the fake hub", key)
+		}
+		if got != want {
+			return fmt.Errorf("%s: fake hub has %+v, want %+v", key, got, want)
+		}
+		return nil
+	}
+}
+
+func fakeLacks(f *hubtest.Fake, key string) func(*terraform.State) error {
+	return func(*terraform.State) error {
+		if _, ok := f.Get(key); ok {
+			return fmt.Errorf("%s still on the fake hub", key)
+		}
+		return nil
+	}
+}
+
+func TestRepoLifecycle(t *testing.T) {
+	f := hubtest.New()
+	defer f.Close()
+	key := "dataset/example-org/seeds"
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		CheckDestroy:             fakeLacks(f, key),
+		Steps: []resource.TestStep{
+			{
+				Config: repoCfg{Name: "seeds", Private: true, Gated: "manual", Discussions: true, Protect: off}.hcl(f),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("huggingface_repo.r", "id", key),
+					resource.TestCheckResourceAttr("huggingface_repo.r", "gated", "manual"),
+					fakeHas(f, key, hubtest.Repo{Private: true, Gated: "manual", DiscussionsDisabled: true}),
+				),
+			},
+			{
+				Config: repoCfg{Name: "seeds", Private: false, Gated: "off", Discussions: false, Protect: off}.hcl(f),
+				Check:  fakeHas(f, key, hubtest.Repo{Private: false, Gated: false, DiscussionsDisabled: false}),
+			},
+			{
+				ResourceName:      "huggingface_repo.r",
+				ImportState:       true,
+				ImportStateId:     key,
+				ImportStateVerify: true,
+				// Not readable from the Hub / state-only.
+				ImportStateVerifyIgnore: []string{"discussions_disabled", "deletion_protection"},
+			},
+		},
+	})
+}
+
+func TestDriftIsCorrected(t *testing.T) {
+	f := hubtest.New()
+	defer f.Close()
+	key := "model/example-org/m"
+	cfg := repoCfg{Type: "model", Name: "m", Private: true, Gated: "auto", Protect: off}.hcl(f)
+	want := hubtest.Repo{Private: true, Gated: "auto"}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		CheckDestroy:             fakeLacks(f, key),
+		Steps: []resource.TestStep{
+			{Config: cfg, Check: fakeHas(f, key, want)},
+			{
+				// Someone flips settings in the web UI.
+				PreConfig: func() { f.Put(key, hubtest.Repo{Private: false, Gated: false}) },
+				Config:    cfg,
+				Check:     fakeHas(f, key, want),
+			},
+			{
+				// Someone deletes the repo in the web UI: Read drops it, apply recreates it.
+				PreConfig: func() { f.Delete(key) },
+				Config:    cfg,
+				Check:     fakeHas(f, key, want),
+			},
+		},
+	})
+}
+
+func TestDeletionProtection(t *testing.T) {
+	f := hubtest.New()
+	defer f.Close()
+	key := "dataset/example-org/keep"
+	protected := repoCfg{Name: "keep", Gated: "off"}.hcl(f) // deletion_protection defaults to true
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		CheckDestroy:             fakeLacks(f, key),
+		Steps: []resource.TestStep{
+			{Config: protected, Check: resource.TestCheckResourceAttr("huggingface_repo.r", "deletion_protection", "true")},
+			{
+				// A rename is a replacement, so it hits the guard too.
+				Config:      repoCfg{Name: "renamed", Gated: "off"}.hcl(f),
+				ExpectError: regexp.MustCompile(`deletion_protection is on`),
+			},
+			{Config: protected, Destroy: true, ExpectError: regexp.MustCompile(`deletion_protection is on`)},
+			{Config: protected, Check: fakeHas(f, key, hubtest.Repo{Gated: false})},
+			// Lifting the guard is a state-only update; the final destroy then succeeds.
+			{Config: repoCfg{Name: "keep", Gated: "off", Protect: off}.hcl(f)},
+		},
+	})
+	if n := f.CallsTo("DELETE", "/api/repos/delete"); n != 1 {
+		t.Fatalf("want exactly one delete call (the final destroy), got %d", n)
+	}
+}
+
+func TestCreateConflictAndImport(t *testing.T) {
+	f := hubtest.New()
+	defer f.Close()
+	key := "dataset/example-org/my-dataset"
+	f.Put(key, hubtest.Repo{Gated: false, DiscussionsDisabled: false})
+	cfg := repoCfg{Name: "my-dataset", Gated: "off", Discussions: true, Protect: off}.hcl(f)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{Config: cfg, ExpectError: regexp.MustCompile(`terraform import <address> dataset/example-org/my-dataset`)},
+			{
+				Config: cfg, ResourceName: "huggingface_repo.r", ImportState: true, ImportStateId: key,
+				ImportStatePersist: true,
+				ImportStateCheck: func(s []*terraform.InstanceState) error {
+					if a := s[0].Attributes; a["discussions_disabled"] != "" || a["deletion_protection"] != "true" || a["gated"] != "off" {
+						return fmt.Errorf("imported attributes: %v", a)
+					}
+					return nil
+				},
+			},
+			{
+				// The first apply after import writes the unreadable setting.
+				Config: cfg,
+				Check:  fakeHas(f, key, hubtest.Repo{Gated: false, DiscussionsDisabled: true}),
+			},
+		},
+	})
+}
+
+func TestSpace(t *testing.T) {
+	f := hubtest.New()
+	defer f.Close()
+	key := "space/example-org/demo"
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		CheckDestroy:             fakeLacks(f, key),
+		Steps: []resource.TestStep{
+			{Config: repoCfg{Type: "space", Name: "demo", Gated: "off"}.hcl(f), ExpectError: regexp.MustCompile(`A space needs space_sdk`)},
+			{Config: repoCfg{Type: "space", Name: "demo", Gated: "auto", SDK: "static"}.hcl(f), ExpectError: regexp.MustCompile(`Spaces cannot be gated`)},
+			{Config: repoCfg{Name: "demo", Gated: "off", SDK: "static"}.hcl(f), ExpectError: regexp.MustCompile(`space_sdk only for spaces`)},
+			{
+				Config: repoCfg{Type: "space", Name: "demo", Gated: "off", SDK: "static", Discussions: true, Protect: off}.hcl(f),
+				Check:  fakeHas(f, key, hubtest.Repo{Gated: false, DiscussionsDisabled: true, SDK: "static"}),
+			},
+			{ResourceName: "huggingface_repo.r", ImportState: true, ImportStateId: key, ImportStateVerify: true,
+				ImportStateVerifyIgnore: []string{"discussions_disabled", "deletion_protection"}},
+		},
+	})
+}
+
+func TestBadImportID(t *testing.T) {
+	f := hubtest.New()
+	defer f.Close()
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{{
+			Config:        repoCfg{Name: "x", Gated: "off"}.hcl(f),
+			ResourceName:  "huggingface_repo.r",
+			ImportState:   true,
+			ImportStateId: "example-org/x",
+			ExpectError:   regexp.MustCompile(`Want type/organization/name`),
+		}},
+	})
+}
+
+func TestWhoAmI(t *testing.T) {
+	f := hubtest.New()
+	defer f.Close()
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{{
+			Config: providerBlock(f) + `data "huggingface_whoami" "me" {}`,
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr("data.huggingface_whoami.me", "name", "example-user"),
+				resource.TestCheckResourceAttr("data.huggingface_whoami.me", "orgs.example-org", "admin"),
+				resource.TestCheckResourceAttr("data.huggingface_whoami.me", "token_role", "fineGrained"),
+			),
+		}},
+	})
+}
+
+func TestBadToken(t *testing.T) {
+	f := hubtest.New()
+	defer f.Close()
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{{
+			Config:      fmt.Sprintf("provider \"huggingface\" {\n  endpoint = %q\n  token = \"hf_wrong\"\n}\n", f.URL) + `data "huggingface_whoami" "me" {}`,
+			ExpectError: regexp.MustCompile(`Invalid credentials in Authorization header`),
+		}},
+	})
+}
